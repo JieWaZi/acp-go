@@ -341,6 +341,8 @@ func (c *Client) captureTerminalLocked(t *turn, native protocol.TurnElement) {
 }
 
 type observation struct {
+	// turnReady marks admission of the original host turn.
+	turnReady bool
 	// notification is the independent ACP observation.
 	notification acp.SessionNotification
 	// bytes is the retained size charged to this owner until delivery returns.
@@ -384,6 +386,16 @@ func (c *Client) observeTurn(t *turn) {
 		case event, ok := <-t.updates:
 			if !ok {
 				return
+			}
+			if event.turnReady {
+				c.mu.Lock()
+				observer := c.turnReady
+				ready := c.steerTargetLocked(t, value(t.outcome.Turn.NativeTurnID))
+				c.mu.Unlock()
+				if observer != nil && ready {
+					observer(t.observeCtx, scope)
+				}
+				continue
 			}
 			err := c.host.Observe(t.observeCtx, scope, event.notification)
 			c.mu.Lock()
