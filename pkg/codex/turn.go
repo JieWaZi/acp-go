@@ -362,6 +362,11 @@ func (c *Client) bindTurnLocked(t *turn, id string) {
 		t.outcome.Turn.ConsumedInputIDs = append(t.outcome.Turn.ConsumedInputIDs, *t.input.NativeInputID)
 	}
 	close(t.ready)
+	if c.turnReady != nil && !t.compact && t.input.HostInvocationID != "" && c.steerTargetLocked(t, id) {
+		// Binding precedes replay of early content. Wake the host independently
+		// of model output so a queued control can address this exact turn.
+		t.updates <- observation{turnReady: true}
+	}
 	early := t.early
 	candidate := t.earlyTurns[id]
 	if candidate != nil {

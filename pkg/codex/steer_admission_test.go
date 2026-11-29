@@ -14,13 +14,9 @@ import (
 
 func TestDirectSteerAdmitsExactInputBeforeWrite(t *testing.T) {
 	active := make(chan agentclient.Scope, 1)
-	c, ctx, session, trace := newFixture(t, "late_steer_ack", agentclient.HostCallbacks{
-		Observe: func(_ context.Context, scope agentclient.Scope, n acp.SessionNotification) error {
-			if n.Update.AgentMessageChunk != nil {
-				active <- scope
-			}
-			return nil
-		},
+	c, ctx, session, trace := newFixture(t, "late_steer_ack", agentclient.HostCallbacks{})
+	c.SetTurnReadyObserver(func(_ context.Context, scope agentclient.Scope) {
+		active <- scope
 	})
 	run := reserve(t, c, ctx, session, agentclient.PromptOptions{HostInvocationID: "opening"})
 	done := make(chan agentclient.PromptResult, 1)
@@ -30,6 +26,9 @@ func TestDirectSteerAdmitsExactInputBeforeWrite(t *testing.T) {
 	case target = <-active:
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
+	}
+	if target.SessionID != session || target.HostInvocationID != "opening" || target.NativeInvocationID == "" {
+		t.Fatalf("turn ready scope = %+v", target)
 	}
 	request := agentclient.SteerRequest{SessionID: session, Target: target, Prompt: []acp.ContentBlock{acp.TextBlock("steer")}}
 	wrong := request

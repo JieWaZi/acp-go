@@ -71,6 +71,8 @@ type Client struct {
 	options Options
 	// host is immutable after construction.
 	host agentclient.HostCallbacks
+	// turnReady observes provider-confirmed host turns independently of content.
+	turnReady func(context.Context, agentclient.Scope)
 	// life ends on transport failure or client shutdown.
 	life context.Context
 	// endLife publishes the first native failure or an orderly client close.
@@ -151,6 +153,14 @@ type Client struct {
 	skillChanged chan struct{}
 	// probing keeps a management timeout from starting redundant health checks.
 	probing bool
+}
+
+// SetTurnReadyObserver registers the host callback before that host submits prompts.
+// The callback runs outside the reader lock and cannot change native admission.
+func (c *Client) SetTurnReadyObserver(observer func(context.Context, agentclient.Scope)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.turnReady = observer
 }
 
 type rpcFrame struct {
