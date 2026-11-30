@@ -3,6 +3,7 @@ package agentclient
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -177,6 +178,46 @@ func RuntimeVersion(ctx context.Context, executable string, args, environment []
 		return ""
 	}
 	return version
+}
+
+// NodePackageVersion reads the version of a known package only when its manifest declares the selected entry point.
+func NodePackageVersion(executable, command string, packages ...string) (string, string) {
+	target, err := filepath.EvalSymlinks(executable)
+	if err != nil {
+		return "", ""
+	}
+	for dir, depth := filepath.Dir(target), 0; depth < 4; dir, depth = filepath.Dir(dir), depth+1 {
+		path := filepath.Join(dir, "package.json")
+		stat, err := os.Lstat(path)
+		const limit = 64 << 10
+		if err != nil || !stat.Mode().IsRegular() || stat.Size() > limit {
+			continue
+		}
+		file, err := os.Open(path)
+		if err != nil {
+			return "", ""
+		}
+		raw, err := io.ReadAll(io.LimitReader(file, limit+1))
+		_ = file.Close()
+		var manifest struct {
+			// Name identifies the publisher package.
+			Name string `json:"name"`
+			// Version is the package build.
+			Version string `json:"version"`
+			// Bin maps command names to package entry points.
+			Bin map[string]string `json:"bin"`
+		}
+		if err != nil || len(raw) > limit || json.Unmarshal(raw, &manifest) != nil {
+			continue
+		}
+		for _, name := range packages {
+			entry := manifest.Bin[command]
+			if manifest.Name == name && filepath.IsLocal(entry) && filepath.Join(dir, entry) == target {
+				return target, manifest.Version
+			}
+		}
+	}
+	return "", ""
 }
 
 // Executable returns the absolute executable selected for this launch.

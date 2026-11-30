@@ -125,19 +125,24 @@ func (c *Client) releaseManagement(p *agentclient.Process) error {
 	return c.releaseProcess(ctx, p)
 }
 
-func (c *Client) command(ctx context.Context, limit time.Duration, args ...string) (output []byte, err error) {
+func (c *Client) command(ctx context.Context, limit time.Duration, args ...string) ([]byte, error) {
+	output, runErr, cleanupErr := c.runCommand(ctx, limit, args...)
+	return output, errors.Join(runErr, cleanupErr)
+}
+
+func (c *Client) runCommand(ctx context.Context, limit time.Duration, args ...string) (output []byte, runErr, cleanupErr error) {
 	ctx, finish := c.managementContext(ctx, limit)
 	defer finish()
 	p, err := c.process(args, c.options.WorkingDirectory, c.options.Environment)
 	if err != nil {
-		return nil, err
+		return nil, err, nil
 	}
 	if err := c.registerProcess(p); err != nil {
-		return nil, err
+		return nil, err, nil
 	}
-	defer func() { err = errors.Join(err, c.releaseManagement(p)) }()
+	defer func() { cleanupErr = c.releaseManagement(p) }()
 	if err := p.Start(ctx); err != nil {
-		return nil, err
+		return nil, err, nil
 	}
 	_ = p.Stdin().Close()
 	type readResult struct {
@@ -149,23 +154,23 @@ func (c *Client) command(ctx context.Context, limit time.Duration, args ...strin
 	select {
 	case value := <-read:
 		if value.err != nil {
-			return nil, errors.New("Claude command stdout could not be read")
+			return nil, errors.New("Claude command stdout could not be read"), nil
 		}
 		if len(value.data) > 64<<10 {
-			return nil, errors.New("Claude command output exceeded limit")
+			return nil, errors.New("Claude command output exceeded limit"), nil
 		}
 		output = value.data
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, ctx.Err(), nil
 	}
 	exit, err := p.Wait(ctx)
 	if err != nil {
-		return output, err
+		return output, err, nil
 	}
 	if exit.Err != nil {
-		return output, commandExit(exit.Code)
+		return output, commandExit(exit.Code), nil
 	}
-	return output, nil
+	return output, nil, nil
 }
 
 func (c *Client) probe(ctx context.Context, read func(context.Context, *wire, protocol.InitializeControlResponse) error) (err error) {

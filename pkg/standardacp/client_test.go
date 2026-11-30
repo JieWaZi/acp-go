@@ -764,10 +764,6 @@ func TestStandardACPProcess(t *testing.T) {
 		version = "1.52.0"
 	}
 	args := os.Args[slices.Index(os.Args, "--")+1:]
-	if slices.Equal(args, []string{"--version"}) {
-		_, _ = os.Stdout.WriteString(provider + " " + version + "\n")
-		os.Exit(0)
-	}
 	wantArgs := map[string][]string{"kimi": {"acp"}, "gemini": {"--acp"}, "grok": {"--no-auto-update", "agent", "stdio"}, "opencode": {"acp"}}
 	if !slices.Equal(args, wantArgs[provider]) {
 		os.Exit(41)

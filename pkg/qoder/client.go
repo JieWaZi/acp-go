@@ -92,7 +92,6 @@ func NewClient(ctx context.Context, options Options, host agentclient.HostCallba
 				return agentclient.RedactProcessDiagnostic(record)
 			},
 		},
-		Version:   acpclient.VersionProbe{Args: append(slices.Clone(options.PrefixArgs), "--version"), Required: true},
 		RuntimeID: options.RuntimeID, Logger: options.Logger,
 		Protocol: acpclient.Protocol{
 			// Preserve unknown counters from builds without the verified receipt.

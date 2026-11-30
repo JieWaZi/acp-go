@@ -247,6 +247,9 @@ func (c *Client) Initialize(ctx context.Context, request acp.InitializeRequest) 
 	if err != nil {
 		return acp.InitializeResponse{}, err
 	}
+	if version == "" && c.opts.Protocol.ReadNativeVersion != nil {
+		version = c.opts.Protocol.ReadNativeVersion(native)
+	}
 	if response.AgentInfo == nil {
 		response.AgentInfo = &acp.Implementation{Name: c.opts.RuntimeID, Version: version}
 	}

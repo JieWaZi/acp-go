@@ -66,6 +66,10 @@ func (client sessionClient) prompt(value string) acp.PromptRequest {
 	return acp.PromptRequest{SessionId: client.id, Prompt: []acp.ContentBlock{acp.TextBlock(value)}}
 }
 
+func TestClaudeOpensWithUnavailableLauncherVersion(t *testing.T) {
+	startMode(t, agentclient.HostCallbacks{}, "version-unavailable", nil)
+}
+
 func TestGateAndCancellationLeaveNativeInputEmpty(t *testing.T) {
 	client, marker, ctx := start(t, agentclient.HostCallbacks{})
 	ctx, cancel := context.WithCancel(ctx)

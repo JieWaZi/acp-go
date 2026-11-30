@@ -135,6 +135,10 @@ func NewClient(ctx context.Context, options Options, host agentclient.HostCallba
 			args = append(args, "--approval-mode", "default")
 		}
 	case Grok:
+		protocol.ReadNativeVersion = func(response acp.InitializeResponse) string {
+			version, _ := response.Meta["agentVersion"].(string)
+			return version
+		}
 		args = []string{"--no-auto-update", "agent", "stdio"}
 		protocol.BlockUntypedExtensions = true
 		protocol.ReadPromptUsage = func(_ string, _ *acpclient.PromptUsageCounters, meta map[string]any) (*acpmeta.TurnUsage, acpclient.PromptUsageScope) {
@@ -186,7 +190,6 @@ func NewClient(ctx context.Context, options Options, host agentclient.HostCallba
 			Env: environment, Dir: cwd,
 		},
 		RuntimeID: string(options.Provider), Logger: options.Logger, Protocol: protocol,
-		Version:            acpclient.VersionProbe{Args: append(slices.Clone(options.PrefixArgs), "--version")},
 		RequireVerifiedMCP: options.RequireVerifiedMCP,
 	}, host)
 }

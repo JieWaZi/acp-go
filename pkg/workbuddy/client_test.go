@@ -66,7 +66,7 @@ func TestWorkBuddyNativeQuestions(t *testing.T) {
 				}
 			}()
 			initialized, err := client.Initialize(ctx, acp.InitializeRequest{ProtocolVersion: 1})
-			if err != nil || initialized.AgentInfo == nil || acpmeta.RuntimeVersion(initialized.AgentInfo.Meta) != "2.151.0" {
+			if err != nil || initialized.AgentInfo == nil || acpmeta.RuntimeVersion(initialized.AgentInfo.Meta) != "" {
 				t.Fatalf("initialize: %#v %v", initialized, err)
 			}
 			session, err := client.NewSession(ctx, acp.NewSessionRequest{Cwd: cwd})
@@ -375,14 +375,6 @@ func TestNativeWorkBuddy(t *testing.T) {
 	scenario := os.Getenv("WORKBUDDY_FIXTURE")
 	if scenario == "" {
 		return
-	}
-	if os.Args[len(os.Args)-1] == "--version" {
-		if strings.HasPrefix(scenario, "history-") {
-			fmt.Println("2.180.0")
-			os.Exit(0)
-		}
-		fmt.Println("2.151.0")
-		os.Exit(0)
 	}
 	trace, err := os.Create(os.Getenv("WORKBUDDY_TRACE"))
 	if err != nil || os.Args[len(os.Args)-1] != "--acp" {

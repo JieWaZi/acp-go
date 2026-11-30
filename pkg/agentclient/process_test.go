@@ -563,3 +563,35 @@ func TestRuntimeVersionReadsOnlyBoundedSuccessfulOutput(t *testing.T) {
 		})
 	}
 }
+
+func TestNodePackageVersionRequiresTheSelectedEntrypoint(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "dist", "bundle")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(dir, "cli.js")
+	other := filepath.Join(dir, "other.js")
+	for _, path := range []string{bin, other} {
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manifest := `{"name":"example-cli","version":"1.2.3","bin":{"example":"dist/bundle/cli.js"}}`
+	if err := os.WriteFile(filepath.Join(root, "package.json"), []byte(manifest), 0600); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := filepath.EvalSymlinks(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if path, version := NodePackageVersion(bin, "example", "example-cli"); path != resolved || version != "1.2.3" {
+		t.Fatalf("installation evidence = %q, %q", path, version)
+	}
+	if _, version := NodePackageVersion(other, "example", "example-cli"); version != "" {
+		t.Fatalf("unrelated entry point borrowed version %q", version)
+	}
+	if _, version := NodePackageVersion(bin, "example", "other-cli"); version != "" {
+		t.Fatalf("unrelated package borrowed version %q", version)
+	}
+}

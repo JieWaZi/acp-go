@@ -146,7 +146,14 @@ func NewClient(ctx context.Context, options Options, host agentclient.HostCallba
 		return nil, err
 	}
 	options.Executable = process.Executable()
-	return &Client{options: options, host: host, openGate: make(chan struct{}, 1), sessions: make(map[acp.SessionId]*session), processes: make(map[*session]struct{}), ledger: make(map[acp.SessionId]*outcomeLedger)}, nil
+	var version string
+	if len(options.PrefixArgs) == 0 {
+		target, installed := agentclient.NodePackageVersion(options.Executable, "pi", "@earendil-works/pi-coding-agent", "@mariozechner/pi-coding-agent")
+		if versionPattern.MatchString(installed) {
+			options.Executable, version = target, installed
+		}
+	}
+	return &Client{options: options, version: version, host: host, openGate: make(chan struct{}, 1), sessions: make(map[acp.SessionId]*session), processes: make(map[*session]struct{}), ledger: make(map[acp.SessionId]*outcomeLedger)}, nil
 }
 
 var versionPattern = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+([-+][a-zA-Z0-9.+-]+)?$`)
@@ -209,6 +216,9 @@ func (c *Client) Initialize(ctx context.Context, request acp.InitializeRequest) 
 // readVersion uses the same contained process owner and keeps failed cleanup
 // registered for Close. A wrapper that omits version output can still speak RPC.
 func (c *Client) readVersion(ctx context.Context) (string, error) {
+	if c.version != "" {
+		return c.version, nil
+	}
 	spec := c.processSpec(c.options.WorkingDirectory, nil, nil)
 	spec.Args = append(slices.Clone(c.options.PrefixArgs), "--version")
 	p, err := agentclient.NewProcess(spec)

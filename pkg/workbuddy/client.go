@@ -75,7 +75,6 @@ func NewClient(ctx context.Context, options Options, host agentclient.HostCallba
 			Executable: options.Executable, Args: append(args, "--acp"),
 			Env: options.Environment, Dir: options.WorkingDirectory, Redact: agentclient.RedactProcessDiagnostic,
 		},
-		Version:   acpclient.VersionProbe{Args: append(slices.Clone(options.PrefixArgs), "--version")},
 		RuntimeID: "workbuddy", Logger: options.Logger,
 		Protocol: acpclient.Protocol{
 			PromptUsage: acpclient.UsageUnavailable, Private: interactionCodec{}, PrepareInitialize: prepareInitialize,

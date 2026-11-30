@@ -39,11 +39,7 @@ func TestNativeQoder(t *testing.T) {
 	}
 	version := os.Getenv("ACP_FAMILY_QODER_USAGE_VERSION")
 	if command == "--version" {
-		if version == "" {
-			version = "0.15.0"
-		}
-		fmt.Println("Qoder CLI " + version)
-		os.Exit(0)
+		os.Exit(81)
 	}
 	if command != "--acp" {
 		os.Exit(2)
@@ -572,7 +568,7 @@ func TestQoderDirectNormalizesAllConfigurationEvidence(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if initialized.AgentInfo == nil || initialized.AgentInfo.Name != runtime || acpmeta.RuntimeVersion(initialized.AgentInfo.Meta) != "0.15.0" {
+			if initialized.AgentInfo == nil || initialized.AgentInfo.Name != runtime || acpmeta.RuntimeVersion(initialized.AgentInfo.Meta) != "" {
 				t.Fatalf("regional version: %#v", initialized.AgentInfo)
 			}
 			first, err := client.NewSession(ctx, acp.NewSessionRequest{Cwd: options.WorkingDirectory})

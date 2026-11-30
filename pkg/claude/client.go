@@ -129,8 +129,14 @@ func NewClient(ctx context.Context, options Options, host agentclient.HostCallba
 		return nil, err
 	}
 	options.Executable = frozen.Executable()
+	var version string
+	if len(options.PrefixArgs) == 0 {
+		if target, installed := installedClaudeVersion(options.Executable); installed != "" {
+			options.Executable, version = target, installed
+		}
+	}
 	lifetime, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	return &Client{options: options, host: host, ctx: lifetime, cancel: cancel,
+	return &Client{options: options, host: host, ctx: lifetime, cancel: cancel, version: version,
 		sessions: make(map[acp.SessionId]*session), operations: make(map[acp.SessionId]struct{}),
 		ledgers: make(map[acp.SessionId]*outcomeLedger), management: make(map[*agentclient.Process]struct{}), changed: make(chan struct{}),
 	}, nil
@@ -201,11 +207,7 @@ func (c *Client) Initialize(ctx context.Context, req acp.InitializeRequest) (acp
 	c.initializing = true
 	c.mu.Unlock()
 
-	data, err := c.command(ctx, startupTimeout, "--version")
-	version := strings.Fields(string(data))
-	if err == nil && (len(version) == 0 || !claudeVersion.MatchString(version[0])) {
-		err = errors.New("Claude did not report a supported CLI version")
-	}
+	version, err := c.startupVersion(ctx)
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -220,7 +222,7 @@ func (c *Client) Initialize(ctx context.Context, req acp.InitializeRequest) (acp
 	if err := ctx.Err(); err != nil {
 		return acp.InitializeResponse{}, err
 	}
-	c.version = version[0]
+	c.version = version
 	c.forms = req.ClientCapabilities.Elicitation != nil && req.ClientCapabilities.Elicitation.Form != nil
 	// Legacy ACP callers do not read or acknowledge foreground receipts.
 	// Direct hosts negotiate retention. Detached and autonomous outcomes
@@ -228,6 +230,40 @@ func (c *Client) Initialize(ctx context.Context, req acp.InitializeRequest) (acp
 	c.foregroundReceipts, _ = req.ClientCapabilities.Meta[acpmeta.NativeTurnReceiptsCapability].(bool)
 	c.initialized = true
 	return c.capabilitiesLocked(), nil
+}
+
+func installedClaudeVersion(executable string) (string, string) {
+	if target, version := agentclient.NodePackageVersion(executable, "claude", "@anthropic-ai/claude-code"); claudeVersion.MatchString(version) {
+		return target, version
+	}
+	target, err := filepath.EvalSymlinks(executable)
+	if err != nil {
+		return "", ""
+	}
+	parent := filepath.Dir(target)
+	claudeDir := filepath.Dir(parent)
+	version := filepath.Base(target)
+	if filepath.Base(parent) == "versions" && filepath.Base(claudeDir) == "claude" &&
+		filepath.Base(filepath.Dir(claudeDir)) == "share" && claudeVersion.MatchString(version) {
+		return target, version
+	}
+	return "", ""
+}
+
+func (c *Client) startupVersion(ctx context.Context) (string, error) {
+	if c.version != "" {
+		return c.version, nil
+	}
+	output, runErr, cleanupErr := c.runCommand(ctx, 3*time.Second, "--version")
+	if cleanupErr != nil {
+		return "", errors.Join(runErr, cleanupErr)
+	}
+	version := strings.Fields(string(output))
+	if runErr == nil && len(version) != 0 && claudeVersion.MatchString(version[0]) {
+		return version[0], nil
+	}
+	// Version-specific extensions stay disabled until the installation can be identified.
+	return "", ctx.Err()
 }
 
 func (c *Client) capabilitiesLocked() acp.InitializeResponse {

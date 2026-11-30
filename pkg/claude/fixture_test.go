@@ -24,6 +24,9 @@ func TestClaudeFixture(t *testing.T) {
 	for i, arg := range os.Args {
 		switch {
 		case arg == "--version":
+			if f.mode == "version-unavailable" {
+				os.Exit(83)
+			}
 			version := "2.1.309"
 			if strings.HasPrefix(f.mode, "legacy-echo-") {
 				version = "2.1.159"

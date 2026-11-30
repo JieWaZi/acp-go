@@ -16,6 +16,8 @@ type Protocol struct {
 	PrepareInitialize func(*acp.InitializeRequest)
 	// ValidateInitialize verifies the selected native protocol before publication.
 	ValidateInitialize func(acp.InitializeResponse) error
+	// ReadNativeVersion reads version evidence from a provider's initialize metadata.
+	ReadNativeVersion func(acp.InitializeResponse) string
 	// PrepareSessionMeta adds frozen native launch policy to an owned metadata copy.
 	PrepareSessionMeta func(map[string]any)
 	// OpeningMode applies an advertised native mode before publishing a session.
