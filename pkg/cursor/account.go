@@ -74,15 +74,26 @@ func (c *Client) AuthenticationSource() CredentialSource {
 	return DefaultLogin
 }
 
-func parseVersion(executable string, output []byte) string {
-	version := strings.TrimSpace(string(output))
-	if versionPattern.MatchString(version) {
-		return version
-	}
+// launcherVersion reads installed version metadata without running a second CLI process.
+func launcherVersion(executable string) string {
 	if runtime.GOOS == "windows" && runtime.GOARCH == "amd64" {
 		return manifestVersion(executable)
 	}
-	return ""
+	versionDir := filepath.Dir(executable)
+	versions := filepath.Dir(versionDir)
+	version := filepath.Base(versionDir)
+	if filepath.Base(executable) != "cursor-agent" || !versionPattern.MatchString(version) ||
+		filepath.Base(versions) != "versions" || filepath.Base(filepath.Dir(versions)) != "cursor-agent" {
+		return ""
+	}
+	// The official Unix installation places the Node runtime and entry point beside the launcher.
+	for _, name := range []string{"node", "index.js"} {
+		info, err := os.Lstat(filepath.Join(versionDir, name))
+		if err != nil || !info.Mode().IsRegular() {
+			return ""
+		}
+	}
+	return version
 }
 
 // manifestVersion handles the Windows installer layout when its launcher does

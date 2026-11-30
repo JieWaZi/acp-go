@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -46,8 +47,11 @@ func TestCursorUsageClientFixture(t *testing.T) {
 		}
 		switch request.Method {
 		case "initialize":
-			// The official ACP handshake omits agentInfo; a separate CLI probe supplies its version.
-			reply(map[string]any{"protocolVersion": 1, "agentCapabilities": map[string]any{"promptCapabilities": map[string]any{"image": true}}})
+			reply(map[string]any{
+				"protocolVersion":   1,
+				"agentCapabilities": map[string]any{"promptCapabilities": map[string]any{"image": true}},
+				"agentInfo":         map[string]any{"name": "cursor", "version": observedVersion},
+			})
 		case "session/new":
 			reply(map[string]any{"sessionId": usageTestSession, "configOptions": []map[string]any{{"id": "model", "name": "Model", "type": "select", "category": "model", "currentValue": "composer", "options": []map[string]any{{"value": "composer", "name": "Composer"}}}}})
 		case "session/set_config_option":
@@ -123,7 +127,7 @@ func newCursorUsageFixtureClient(t *testing.T, host agentclient.HostCallbacks, e
 		t.Fatal(err)
 	}
 	if initialized.AgentInfo == nil || initialized.AgentInfo.Name != "cursor" || acpmeta.RuntimeVersion(initialized.AgentInfo.Meta) != observedVersion {
-		t.Fatalf("missing native agentInfo lost the launcher version: %+v", initialized.AgentInfo)
+		t.Fatalf("native agentInfo lost the reported version: %+v", initialized.AgentInfo)
 	}
 	response, err := client.NewSession(context.Background(), acp.NewSessionRequest{Cwd: t.TempDir(), McpServers: []acp.McpServer{}})
 	if err != nil {
@@ -327,6 +331,35 @@ func TestCursorUsageClientFreezesExecutableAndDoesNotCreateDirectory(t *testing.
 	}
 	if client.opts.Executable != target || client.Executable() != target {
 		t.Fatal("launcher retarget changed frozen executable")
+	}
+}
+
+func TestCursorReadsVersionFromFrozenUnixInstallation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix installation layout")
+	}
+	root := t.TempDir()
+	dir := filepath.Join(root, "cursor-agent", "versions", observedVersion)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"cursor-agent", "node", "index.js"} {
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	executable := filepath.Join(dir, "cursor-agent")
+	if version := launcherVersion(executable); version != observedVersion {
+		t.Fatalf("launcher version = %q, want %q", version, observedVersion)
+	}
+	if version := launcherVersion(filepath.Join(root, observedVersion, "cursor-agent")); version != "" {
+		t.Fatalf("unrecognized layout supplied version %q", version)
+	}
+	if err := os.Remove(filepath.Join(dir, "index.js")); err != nil {
+		t.Fatal(err)
+	}
+	if version := launcherVersion(executable); version != "" {
+		t.Fatalf("incomplete installation supplied version %q", version)
 	}
 }
 

@@ -15,23 +15,25 @@ import (
 // Executable returns the resolved launcher shared by this client's native operations.
 func (c *Client) Executable() string { return c.proc.Executable() }
 
-// VersionProbe reads bounded version evidence from the selected executable.
+// VersionProbe supplies version evidence from the selected executable.
 type VersionProbe struct {
-	// Args is the complete argument list for the one-shot native command.
+	// Args is the complete argument list for the one-shot command; nil skips it.
 	Args []string
-	// Required rejects startup when the executable does not prove its version.
+	// Installed is the version established from the frozen installation when Args is nil.
+	Installed string
+	// Required rejects startup when the command does not prove its version.
 	Required bool
-	// Parse handles the provider's version layout, including a native manifest fallback.
+	// Parse handles the provider's version output, including a native manifest fallback.
 	Parse func(executable string, stdout []byte) string
 }
 
 var semanticVersion = regexp.MustCompile(`\b[vV]?[0-9]+\.[0-9]+\.[0-9]+(?:[-+][a-zA-Z0-9.]+)?\b`)
 
 func (c *Client) probeVersion(ctx context.Context) (version string, err error) {
-	if c.probe == nil {
-		return "", nil
-	}
 	options := c.opts.Version
+	if c.probe == nil {
+		return options.Installed, nil
+	}
 	op, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	defer func() {

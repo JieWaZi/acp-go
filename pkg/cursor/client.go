@@ -167,10 +167,12 @@ func NewClient(ctx context.Context, options Options, host agentclient.HostCallba
 	}
 	options.Executable = proc.Executable()
 	target, err := filepath.EvalSymlinks(options.Executable)
-	if err != nil || cliName(options.Executable) == "cursor" || cliName(target) == "cursor" {
+	launcher := cliName(options.Executable)
+	if err != nil || launcher == "cursor" || cliName(target) == "cursor" ||
+		launcher == "agent" && cliName(target) != "cursor-agent" {
 		return nil, errors.New("selected executable is not a Cursor CLI launcher")
 	}
-	// The official updater atomically replaces the launcher symlink; management, version probes, and ACP must share one frozen installation target.
+	// The official updater atomically replaces the launcher symlink; management and ACP must share one frozen installation target.
 	options.Executable = target
 	management, stop := context.WithCancel(context.WithoutCancel(ctx))
 	client := &Client{opts: options, apiKey: apiKey, management: management, stopManagement: stop}
@@ -181,7 +183,7 @@ func NewClient(ctx context.Context, options Options, host agentclient.HostCallba
 	}
 	shared, err := acpclient.NewClient(ctx, acpclient.Options{
 		Process: spec, RuntimeID: "cursor", Logger: options.Logger,
-		Version:  acpclient.VersionProbe{Args: append(slices.Clone(options.PrefixArgs), "--version"), Required: true, Parse: parseVersion},
+		Version:  acpclient.VersionProbe{Installed: launcherVersion(target)},
 		Protocol: cursorProtocol(client), RequireVerifiedMCP: options.RequireVerifiedMCP,
 	}, host)
 	if err != nil {

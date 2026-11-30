@@ -54,6 +54,10 @@ func TestCursorFixture(t *testing.T) {
 		_ = encoder.Encode(map[string]any{"jsonrpc": "2.0", "id": id, "result": result})
 	}
 	if len(os.Args) > 0 && os.Args[len(os.Args)-1] == "--version" {
+		_, _ = fmt.Fprintln(trace, "--version")
+		if scenario == "version-unavailable" {
+			os.Exit(1)
+		}
 		_, _ = fmt.Fprintln(os.Stdout, "2026.10.22-27dcf5f")
 		os.Exit(0)
 	}
@@ -373,6 +377,18 @@ func openOne(t *testing.T, client *cursor.Client, ctx context.Context, trace str
 		t.Fatal(err)
 	}
 	return opened
+}
+
+func TestCursorStartsACPWithoutVersionCommand(t *testing.T) {
+	client, ctx, trace := candidate(t, "version-unavailable", agentclient.HostCallbacks{})
+	openOne(t, client, ctx, trace)
+	wire, err := os.ReadFile(trace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(wire), "--version") || !strings.Contains(string(wire), `"method":"session/new"`) {
+		t.Fatalf("expected direct ACP startup, got %s", wire)
+	}
 }
 
 func TestOpeningPublishesSetterReadyEvidence(t *testing.T) {
