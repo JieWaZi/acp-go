@@ -805,11 +805,15 @@ func planUpdate(steps []protocol.PlanElement) acp.SessionUpdate {
 	return acp.UpdatePlan(entries...)
 }
 
+func nativeToolFailed(item protocol.ThreadItem) bool {
+	return value(item.Status) == "failed" || value(item.Status) == "declined" || item.Error != nil || item.Success != nil && !*item.Success || value(item.ExitCode) != 0
+}
+
 func (c *Client) toolItemLocked(t *turn, item protocol.ThreadItem, complete bool) {
 	status := acp.ToolCallStatusInProgress
 	if complete {
 		status = acp.ToolCallStatusCompleted
-		if value(item.Status) == "failed" || value(item.Status) == "declined" || item.Error != nil || item.Success != nil && !*item.Success || value(item.ExitCode) != 0 {
+		if nativeToolFailed(item) {
 			status = acp.ToolCallStatusFailed
 		}
 	}

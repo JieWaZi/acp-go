@@ -689,7 +689,7 @@ func (c *Client) approvalChildLocked(id CallbackIdentity, projection *SubagentEv
 		return nil
 	}
 	if id.ToolID != "" {
-		if !ch.tools[string(id.ToolID)] {
+		if ch.tools[string(id.ToolID)].Status != "running" {
 			return nil
 		}
 	}

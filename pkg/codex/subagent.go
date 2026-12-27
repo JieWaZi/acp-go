@@ -17,8 +17,12 @@ type subagentThread struct {
 	drained <-chan struct{}
 	// turn is the confirmed native turn on the child thread.
 	turn string
+	// turnSettled fences replays of turn/completed independently of an earlier parent wait.
+	turnSettled bool
 	// final is a bounded final-answer item pending matching turn completion.
 	final string
+	// operations holds only sanitized tool summaries and terminal tombstones.
+	operations map[string]acpmeta.SubagentOperation
 	// latest holds a bounded snapshot for duplicate and stale progress suppression.
 	latest acpmeta.Subagent
 }
@@ -180,8 +184,13 @@ func (c *Client) observeSubagentsLocked(s *session, scope agentclient.Scope, dra
 				next.Status = "starting"
 			}
 		}
-		if status == "completed" && state.Message != nil {
-			next.Result = *state.Message
+		if status == "completed" && next.Result == "" {
+			next.Result = value(state.Message)
+			if next.Result == "" {
+				next.Result = child.final
+			}
+		} else if (status == "failed" || status == "cancelled") && state.Message != nil {
+			next.Failure = *state.Message
 		}
 		c.publishChildLocked(s, child, next)
 	}
@@ -229,7 +238,7 @@ func (c *Client) childStatusLocked(id string, status protocol.ThreadStatus) {
 // approval or turn. Only consume events for a previously announced descendant.
 func (c *Client) receiveSubagentLocked(method string, event turnEvent) {
 	s, child := c.childThreadLocked(string(event.ThreadID))
-	if child == nil || s.closing || c.closing || child.ended() {
+	if child == nil || s.closing || c.closing || child.ended() && method != protocol.MethodTurnCompleted {
 		return
 	}
 	next := child.latest
@@ -257,23 +266,22 @@ func (c *Client) receiveSubagentLocked(method string, event turnEvent) {
 		case protocol.CollabAgentToolCall, protocol.SubAgentActivity:
 			c.observeSubagentsLocked(s, child.scope, child.drained, next.ID, item, method == protocol.MethodItemCompleted)
 			return
-		case "commandExecution", "fileChange", "webSearch", "imageGeneration":
-			next.Activity = string(item.Type)
-		case "mcpToolCall", "dynamicToolCall":
-			next.Activity = value(item.Tool)
 		default:
-			return
+			next.Operation = child.operation(item, method == protocol.MethodItemCompleted)
+			if next.Operation == nil {
+				return
+			}
+			next.Activity = next.Operation.Kind
 		}
 		next.Status = "running"
 	case protocol.MethodTurnCompleted:
-		if child.turn == "" || child.turn != event.Turn.ID {
+		if child.turn == "" || child.turn != event.Turn.ID || child.turnSettled {
 			return
 		}
 		switch event.Turn.Status {
 		case protocol.FluffyCompleted:
 			next.Status = "completed"
 			next.Result = child.final
-			child.final = ""
 			for _, item := range event.Turn.Items {
 				if item.Type == protocol.AgentMessage && value(item.Phase) == "final_answer" {
 					next.Result = value(item.Text)
@@ -281,15 +289,115 @@ func (c *Client) receiveSubagentLocked(method string, event turnEvent) {
 			}
 		case protocol.Failed:
 			next.Status = "failed"
+			if event.Turn.Error != nil {
+				next.Failure = event.Turn.Error.Message
+			}
 		case protocol.FluffyInterrupted:
 			next.Status = "cancelled"
 		default:
 			return
 		}
+		// A wait receipt can settle this child before its own turn payload
+		// arrives. Only the same turn and outcome can supply missing details.
+		if child.ended() {
+			if child.latest.Status != next.Status {
+				return
+			}
+			if child.latest.Result != "" {
+				next.Result = child.latest.Result
+			}
+			if child.latest.Failure != "" {
+				next.Failure = child.latest.Failure
+			}
+		}
+		child.turnSettled = true
+		child.final = ""
+		// Some bridges report tool outcomes only inside the completed turn.
+		// A pending item cannot be called successful merely because the turn ended.
+		for _, item := range event.Turn.Items {
+			switch value(item.Status) {
+			case "completed", "failed", "declined", "cancelled", "canceled", "interrupted":
+			default:
+				continue
+			}
+			if op := child.operation(item, true); op != nil {
+				progress := child.latest
+				progress.Operation = op
+				progress.Activity = op.Kind
+				c.publishChildLocked(s, child, progress)
+				next.Activity = op.Kind
+			}
+		}
 	default:
 		return
 	}
 	c.publishChildLocked(s, child, next)
+}
+
+// Only native types and structured locations are safe to expose. In particular,
+// commands, diffs, MCP arguments and aggregated output remain in the child.
+func (child *subagentThread) operation(item protocol.ThreadItem, complete bool) *acpmeta.SubagentOperation {
+	if item.ID == "" || len(item.ID) > maxNativeIDBytes {
+		return nil
+	}
+	prev, known := child.operations[item.ID]
+	if known && prev.Status != "running" || !known && len(child.operations) >= maxPendingUpdates {
+		return nil
+	}
+	op := acpmeta.SubagentOperation{ID: item.ID, Status: "running", Kind: "other"}
+	switch item.Type {
+	case "commandExecution":
+		op.Kind = "execute"
+		if len(item.CommandActions) == 1 {
+			action := item.CommandActions[0]
+			switch action.Type {
+			case protocol.CommandActionTypeRead:
+				op.Kind = "read"
+				op.File = acpmeta.SubagentFile(value(action.Path))
+			case protocol.CommandActionTypeSearch, protocol.ListFiles:
+				op.Kind = "search"
+			}
+		}
+	case "fileChange":
+		op.Kind = "edit"
+		if len(item.Changes) == 1 {
+			change := item.Changes[0]
+			op.File = acpmeta.SubagentFile(change.Path)
+			if change.Kind.Type == protocol.Delete {
+				op.Kind = "delete"
+			} else if change.Kind.MovePath != nil {
+				op.Kind = "move"
+			}
+		}
+	case "webSearch":
+		op.Kind = "search"
+	case "imageGeneration", "mcpToolCall", "dynamicToolCall":
+	default:
+		return nil
+	}
+	if known && op.File == "" {
+		op.File = prev.File
+		op.Kind = prev.Kind
+	}
+	if complete {
+		op.Status = "completed"
+		switch value(item.Status) {
+		case "cancelled", "canceled", "interrupted":
+			op.Status = "cancelled"
+		default:
+			if nativeToolFailed(item) || item.Failure != nil {
+				op.Status = "failed"
+			}
+		}
+	}
+	if prev == op {
+		return nil
+	}
+	if child.operations == nil {
+		child.operations = make(map[string]acpmeta.SubagentOperation)
+	}
+	child.operations[item.ID] = op
+	return &op
 }
 
 func (c *Client) publishChildLocked(s *session, child *subagentThread, next acpmeta.Subagent) {
@@ -301,6 +409,8 @@ func (c *Client) publishChildLocked(s *session, child *subagentThread, next acpm
 		return
 	}
 	child.latest = next
+	// A tool transition belongs to this notification, not later turn or wait events.
+	child.latest.Operation = nil
 	c.deliverChildLocked(s, child, next)
 }
 
@@ -308,10 +418,14 @@ func (c *Client) deliverChildLocked(s *session, child *subagentThread, next acpm
 	update := acp.SessionUpdate{SessionInfoUpdate: &acp.SessionSessionInfoUpdate{SessionUpdate: "session_info_update"}}
 	meta := acpmeta.WithSubagent(nil, next)
 	if t := s.active; t != nil && t.outcome.Turn.InvocationID == child.scope.NativeInvocationID && !t.finishing {
+		// Reserve queue slots for terminal reports and the foreground answer.
+		if next.Operation != nil && len(t.updates) >= cap(t.updates)-4 {
+			return
+		}
 		c.queueLocked(t, update, meta)
 		return
 	}
-	if len(s.lateChildren) >= maxPendingUpdates {
+	if len(s.lateChildren) >= maxPendingUpdates || next.Operation != nil && len(s.lateChildren) >= maxPendingUpdates-4 {
 		return
 	}
 	s.lateChildren = append(s.lateChildren, childDelivery{scope: child.scope, drained: child.drained, notification: acp.SessionNotification{SessionId: s.id, Update: update, Meta: meta}})

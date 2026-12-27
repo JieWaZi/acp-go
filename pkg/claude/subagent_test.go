@@ -55,7 +55,7 @@ func TestClaudeSubagentEarlyToolAndBackgroundResume(t *testing.T) {
 		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"launch","content":"private launch receipt"}]},"tool_use_result":{"agentId":"child","status":"async_launched"}}`,
 		`{"type":"user","parent_tool_use_id":"launch","message":{"content":[{"type":"tool_result","tool_use_id":"same","content":"private read"}]}}`,
 		`{"type":"system","subtype":"task_progress","task_id":"child","run_id":"z","last_tool_name":"Grep","summary":"private interim"}`)
-	if len(children) < 4 || children[0].ID != "child" || !children[0].ChildTool || children[0].Activity != "Read" || children[0].ToolCallID != "launch" || children[0].Model != "haiku" ||
+	if len(children) < 4 || children[0].ID != "child" || !children[0].ChildTool || children[0].Activity != "read" || children[0].ToolCallID != "launch" || children[0].Model != "haiku" ||
 		children[1].RunID != "" || children[1].Role != "Explore" || children[len(children)-1].Activity != "Grep" {
 		t.Fatalf("child activity: %+v", children)
 	}
@@ -162,5 +162,61 @@ func TestClaudeSubagentExplicitRelaunchChangesToolAndRejectsOldSidechain(t *test
 		`{"type":"system","subtype":"task_notification","task_id":"worker","run_id":"2","status":"failed"}`)
 	if len(children) != 4 || children[2].RunID != "2" || children[2].ToolCallID != "new" || children[3].Status != "failed" || s.tools["stale"] != nil {
 		t.Fatalf("relaunch: %+v", children)
+	}
+}
+
+func TestClaudeSubagentDetailsPreserveTaskAndFailure(t *testing.T) {
+	s := claudeSubagentSession()
+	s.startToolLocked(toolOwner{scope: s.current.scope}, protocol.ContentBlock{ID: "start", Name: "Agent", Input: []byte(`{"name":"Reader","description":"Audit files","prompt":"private"}`)})
+	children := claudeSubagentFrames(t, s,
+		`{"type":"system","subtype":"task_started","task_type":"local_agent","task_id":"worker","tool_use_id":"start"}`,
+		`{"type":"system","subtype":"task_notification","task_id":"worker","status":"failed","summary":"No files found"}`)
+	if len(children) != 2 || children[0].Name != "Reader" || children[0].Task != "Audit files" || children[1].Failure != "No files found" || children[1].Result != "" {
+		t.Fatalf("bad task or failure: %+v", children)
+	}
+}
+
+func TestClaudeSubagentMultiblockResult(t *testing.T) {
+	s := claudeSubagentSession()
+	s.startToolLocked(toolOwner{scope: s.current.scope}, protocol.ContentBlock{ID: "one", Name: "Task", Input: []byte(`{"name":"Reader","description":"Audit files","prompt":"private"}`)})
+	children := claudeSubagentFrames(t, s, `{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"one","content":"private"}]},"tool_use_result":{"agentId":"worker","status":"completed","content":[{"type":"text","text":"line one"},{"type":"thinking","text":"private"},{"type":"text","text":"line two"}]}}`)
+	if len(children) != 1 || children[0].Result != "line one\nline two" || children[0].Task != "Audit files" {
+		t.Fatalf("missing child output %+v", children)
+	}
+}
+
+func TestClaudeSubagentToolDetailsBeforeAndAfterTerminal(t *testing.T) {
+	s := claudeSubagentSession()
+	s.startToolLocked(toolOwner{scope: s.current.scope}, protocol.ContentBlock{ID: "launch", Name: "Agent"})
+	children := claudeSubagentFrames(t, s,
+		`{"type":"system","subtype":"task_started","task_type":"local_agent","task_id":"child","tool_use_id":"launch"}`,
+		`{"type":"assistant","parent_tool_use_id":"launch","agent_id":"child","message":{"content":[{"type":"tool_use","id":"edit","name":"Edit","input":{"file_path":"/private/main.go","new_string":"private"}}]}}`,
+		`{"type":"user","parent_tool_use_id":"launch","message":{"content":[{"type":"tool_result","tool_use_id":"edit","is_error":true,"content":"private"}]}}`,
+		`{"type":"system","subtype":"task_notification","task_id":"child","status":"completed","summary":"ok"}`)
+	if len(children) != 4 || children[0].Operation != nil || children[3].Operation != nil || children[3].ChildTool {
+		t.Fatalf("tool on unrelated frame %+v", children)
+	}
+	for i, status := range []string{"running", "failed"} {
+		ch := children[i+1]
+		if !ch.ChildTool || ch.Activity != "edit" || ch.Operation == nil || *ch.Operation != (acpmeta.SubagentOperation{ID: "edit", Kind: "edit", Status: status, File: "main.go"}) {
+			t.Fatalf("bad operation %+v", ch.Operation)
+		}
+	}
+}
+
+func TestClaudeSubagentSuccessfulResultAfterTaskEnd(t *testing.T) {
+	for _, status := range []string{"completed", "failed"} {
+		s := claudeSubagentSession()
+		s.startToolLocked(toolOwner{scope: s.current.scope}, protocol.ContentBlock{ID: "launch", Name: "Agent"})
+		claudeSubagentFrames(t, s,
+			`{"type":"system","subtype":"task_started","task_id":"worker","tool_use_id":"launch","run_id":"t","task_type":"local_agent"}`,
+			`{"type":"system","subtype":"task_updated","task_id":"worker","tool_use_id":"launch","run_id":"t","status":"`+status+`"}`)
+		if s.nativeTasks["worker"].phase != taskEnded {
+			t.Fatal("missing terminal receipt")
+		}
+		got := claudeSubagentFrames(t, s, `{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"launch","content":"private"}]},"tool_use_result":{"agentId":"worker","status":"completed","content":[{"type":"text","text":"verified"}]}}`)
+		if status == "failed" && len(got) != 0 || status == "completed" && (len(got) != 1 || got[0].Status != "completed" || got[0].Result != "verified" || got[0].RunID != "t") {
+			t.Fatalf("late result after %s: %+v", status, got)
+		}
 	}
 }

@@ -62,3 +62,22 @@ func TestPiSubagentChainStopsAndUnknownExtensionIsIgnored(t *testing.T) {
 		t.Fatalf("chain and extension filtering: %+v", children)
 	}
 }
+
+func TestPiSubagentOperationSnapshotsAreIdempotent(t *testing.T) {
+	const progress = `{"type":"tool_execution_update","toolCallId":"call","partialResult":{"details":{"mode":"single","results":[{"agent":"audit","exitCode":0,"task":"private","messages":[{"role":"assistant","content":[{"type":"toolCall","id":"read","name":"write","arguments":{"path":"/private/main.go"}}]}]}]}}}`
+	children := piSubagents(t,
+		`{"type":"tool_execution_start","toolCallId":"call","toolName":"subagent"}`, progress, progress,
+		`{"type":"tool_execution_end","toolCallId":"call","result":{"details":{"mode":"single","results":[{"agent":"audit","exitCode":0,"stopReason":"stop","messages":[{"role":"assistant","content":[{"type":"toolCall","id":"read","name":"write","arguments":{"path":"/private/main.go"}}]},{"role":"toolResult","toolCallId":"read","content":"private","isError":false},{"role":"assistant","content":[{"type":"text","text":"first"},{"type":"thinking","text":"private"},{"type":"text","text":"last"}]}]}]}}}`)
+	var ops []acpmeta.SubagentOperation
+	for _, child := range children {
+		if child.Operation != nil {
+			ops = append(ops, *child.Operation)
+		}
+		if child.Task != "" {
+			t.Fatal("raw task disclosed")
+		}
+	}
+	if len(ops) != 2 || children[0].Activity != "edit" || ops[0].Status != "running" || ops[1].Status != "completed" || ops[0].File != "main.go" || ops[0].ID != "read" || children[len(children)-1].Result != "first\nlast" {
+		t.Fatalf("%+v %+v", ops, children)
+	}
+}

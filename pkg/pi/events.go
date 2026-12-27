@@ -189,7 +189,7 @@ type turnEvents struct {
 	// tools tracks native tool calls that are still in progress.
 	tools map[acp.ToolCallId]string
 	// children suppresses repeated extension snapshots while a call is open.
-	children map[acp.ToolCallId][]acpmeta.Subagent
+	children map[acp.ToolCallId][]piChild
 
 	// delivery queues bounded, ordered host observations.
 	delivery chan observed
@@ -213,7 +213,7 @@ type observed struct {
 func newTurnEvents(s *session, t *invocation, o *agentclient.NativeOutcome, inputID string) *turnEvents {
 	e := &turnEvents{
 		session: s, invocation: t, outcome: o, inputID: inputID,
-		modelCounters: make(map[string]tokenTotals), tools: make(map[acp.ToolCallId]string), children: make(map[acp.ToolCallId][]acpmeta.Subagent),
+		modelCounters: make(map[string]tokenTotals), tools: make(map[acp.ToolCallId]string), children: make(map[acp.ToolCallId][]piChild),
 	}
 	if s.client.host.Observe != nil {
 		e.delivery = make(chan observed, 64)

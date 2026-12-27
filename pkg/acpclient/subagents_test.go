@@ -254,3 +254,36 @@ func TestSubagentToolUpdatesCannotGrantOrRestorePermission(t *testing.T) {
 		}
 	}
 }
+
+func TestSubagentOperationInterleavingAndTerminalEvidence(t *testing.T) {
+	c := childTestClient(t)
+	ingestChildFrame(c, "r", `{"sessionUpdate":"subagent_update","sessionId":"a","state":{"state":"running"}}`)
+	takeChild(t, c)
+	for _, want := range []struct {
+		// raw is the wire payload.
+		raw string
+		// op is the only operation this event may change.
+		op acpmeta.SubagentOperation
+	}{
+		{`{"sessionUpdate":"tool_call","toolCallId":"read-1","kind":"read","title":"private","locations":[{"path":"/private/docs/readme.md"}]}`, acpmeta.SubagentOperation{ID: "read-1", Kind: "read", Status: "running", File: "readme.md"}},
+		{`{"sessionUpdate":"tool_call","toolCallId":"read-2","kind":"read","title":"private","locations":[{"path":"one"},{"path":"two"}]}`, acpmeta.SubagentOperation{ID: "read-2", Kind: "read", Status: "running"}},
+		{`{"sessionUpdate":"tool_call_update","toolCallId":"read-1","status":"completed","rawOutput":"private"}`, acpmeta.SubagentOperation{ID: "read-1", Kind: "read", Status: "completed", File: "readme.md"}},
+		{`{"sessionUpdate":"tool_call_update","toolCallId":"read-2","status":"failed","content":[{"type":"text","text":"private"}]}`, acpmeta.SubagentOperation{ID: "read-2", Kind: "read", Status: "failed"}},
+	} {
+		ingestChildFrame(c, "a", want.raw)
+		got, _ := takeChild(t, c)
+		if got.Operation == nil || *got.Operation != want.op || got.Status != "running" {
+			t.Fatalf("unexpected operation %+v, want %+v", got.Operation, want.op)
+		}
+		ingestChildFrame(c, "a", want.raw)
+		if len(c.observe) > 0 {
+			t.Fatal("duplicate child operation")
+		}
+	}
+	ingestChildFrame(c, "a", `{"sessionUpdate":"tool_call_update","toolCallId":"read-1","status":"in_progress"}`)
+	ingestChildFrame(c, "r", `{"sessionUpdate":"subagent_update","sessionId":"a","state":{"state":"idle","stopReason":"end_turn"}}`)
+	child, _ := takeChild(t, c)
+	if child.Status != "completed" || child.Operation != nil || len(c.observe) > 0 {
+		t.Fatalf("stale operation: %+v", child)
+	}
+}

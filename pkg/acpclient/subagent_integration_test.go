@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -95,26 +96,35 @@ func TestSubagentProviders(t *testing.T) {
 			if len(children) == 0 {
 				t.Fatal("no native child events")
 			}
+			evidence, err := json.Marshal(children)
+			if err != nil || strings.Contains(string(evidence), "private") {
+				t.Fatal("unsafe child evidence")
+			}
 			last := children[len(children)-1]
 			switch provider {
 			case "cursor":
-				if len(children) != 4 || children[0].ToolCallID != "dispatch" || children[1].Activity != "read" || children[2].ParentID != "child" || children[2].ToolCallID == "dispatch" || last.Status != "completed" || last.Model != "small" || last.Name != "Reader" {
+				if len(children) != 4 || children[1].Operation == nil || children[1].Operation.Kind != "read" ||
+					children[0].ToolCallID != "dispatch" || children[1].Activity != "read" || children[2].ParentID != "child" || children[2].ToolCallID == "dispatch" ||
+					last.Status != "completed" || last.Model != "small" || last.Name != "Reader" {
 					t.Fatalf("Cursor updates: %+v", children)
 				}
 			case "opencode":
-				if len(children) != 3 || children[1].Activity != "read" || last.ID != "child" || last.Status != "failed" {
+				if len(children) != 3 || children[1].Operation == nil || children[1].Operation.Kind != "read" || children[1].Activity != "read" || last.ID != "child" || last.Status != "failed" {
 					t.Fatalf("OpenCode updates: %+v", children)
 				}
 			case "kimi":
-				if len(children) != 4 || !children[0].DelegationOnly || children[0].ID != "7:dispatch" || children[2].ToolCallID != "7:dispatch" || children[2].ID != "first" || children[2].Status != "completed" || children[2].Result != "done" || last.ID != "second" || last.Status != "failed" {
+				if len(children) != 4 || children[0].Task != "Review" || !children[0].DelegationOnly || children[0].ID != "7:dispatch" ||
+					children[2].ToolCallID != "7:dispatch" || children[2].ID != "first" || children[2].Status != "completed" || children[2].Result != "done" ||
+					last.Task != "Review" || last.ID != "second" || last.Status != "failed" {
 					t.Fatalf("Kimi journal: %+v", children)
 				}
 			case "grok":
-				if len(children) != 3 || last.ID != "sa" || last.Status != "completed" || last.Result != "done" || last.Role != "research" {
+				if len(children) != 4 || children[1].Operation == nil || children[1].Operation.File != "main.go" || last.ID != "sa" || last.Status != "completed" || last.Result != "done" || last.Role != "research" {
 					t.Fatalf("Grok updates: %+v", children)
 				}
 			default:
-				if !slices.Equal(tools, []acp.ToolCallId{"dispatch"}) || !last.DelegationOnly || last.Status != "delegated" || last.ToolCallID != "dispatch" || last.Name == "private" || provider == "workbuddy" && last.Activity != "read" {
+				if !slices.Equal(tools, []acp.ToolCallId{"dispatch"}) || last.Task != "Review" || !last.DelegationOnly || last.Status != "delegated" || last.ToolCallID != "dispatch" || last.Name == "private" ||
+					provider == "workbuddy" && (len(children) < 2 || last.Activity != "read" || children[1].Operation == nil || children[1].Operation.Kind != "read") {
 					t.Fatalf("delegation: %+v, tools: %q", children, tools)
 				}
 			}
@@ -193,6 +203,8 @@ func TestSubagentProcess(t *testing.T) {
 				emit("_opencode/session/child_update", packet)
 			case "grok":
 				update("root", obj{"sessionUpdate": "subagent_spawned", "parent_session_id": "root", "subagent_type": "research", "subagent_id": "sa", "child_session_id": "native-child"})
+				read["locations"] = []obj{{"path": "/private/main.go"}}
+				update("native-child", read)
 				emit("_x.ai/session_notification", obj{"sessionId": "root", "update": obj{"sessionUpdate": "subagent_progress", "subagent_id": "sa", "tokens_used": 3}})
 				done := obj{"sessionUpdate": "subagent_finished", "subagent_id": "sa", "status": "completed", "output": "done"}
 				emit("x.ai/session/update", obj{"sessionId": "root", "update": done})

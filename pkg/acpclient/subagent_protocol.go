@@ -154,6 +154,18 @@ func childOperation(kind string) string {
 	return ""
 }
 
+// File hints come only from a single ACP tool location, not a command, title or prompt.
+func (f SubagentFrame) fileHint() string {
+	var update struct {
+		// Locations are explicit paths published by the native tool.
+		Locations []acp.ToolCallLocation `json:"locations"`
+	}
+	if json.Unmarshal(f.Raw, &update) != nil || len(update.Locations) != 1 {
+		return ""
+	}
+	return acpmeta.SubagentFile(update.Locations[0].Path)
+}
+
 // The installed SDK's generated ClientCapabilities predates ACP v1 subagents.
 // Preserve its exact JSON (including vendor extensions) and add the standard
 // capability only for direct clients with the scoped observation path enabled.
@@ -185,6 +197,8 @@ func (f SubagentFrame) Delegation() (SubagentEvent, bool) {
 	var params struct {
 		// Input contains optional labels and private instructions.
 		Input struct {
+			// Description is the launcher's short user-facing summary.
+			Description string `json:"description"`
 			// Role is the requested agent type.
 			Role string `json:"subagent_type"`
 			// Name is the configured target, independent of task instructions.
@@ -194,6 +208,6 @@ func (f SubagentFrame) Delegation() (SubagentEvent, bool) {
 		} `json:"rawInput"`
 	}
 	_ = json.Unmarshal(f.Raw, &params)
-	a := acpmeta.Subagent{ID: f.ToolID, ToolCallID: f.ToolID, DelegationOnly: true, Status: "delegated", Role: params.Input.Role, Name: params.Input.Name, Model: params.Input.Model}
+	a := acpmeta.Subagent{ID: f.ToolID, ToolCallID: f.ToolID, DelegationOnly: true, Status: "delegated", Task: params.Input.Description, Role: params.Input.Role, Name: params.Input.Name, Model: params.Input.Model}
 	return SubagentEvent{Parent: f.SessionID, Agent: a, Announce: true, Dispatch: true}, true
 }

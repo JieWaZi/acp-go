@@ -79,7 +79,7 @@ func TestCodexSubagentIsolatesNestedToolsAndLateResult(t *testing.T) {
 	}
 	var activity bool
 	for _, child := range children {
-		activity = activity || child.Activity == "commandExecution"
+		activity = activity || child.Activity == "execute"
 	}
 	if !activity || owner.outcome.ObservedOutput || owner.outcome.Turn.Usage != nil || len(owner.tools) != 1 {
 		t.Fatalf("child leaked into parent: %+v, %+v", children, owner.outcome)
@@ -167,5 +167,60 @@ func TestCodexSubagentConfirmedSendInputStartsFreshRun(t *testing.T) {
 	if len(events) != 2 || events[0].RunID != "send" || events[0].ToolCallID != "send" || events[0].Status != "running" || events[0].Result != "" ||
 		events[1].RunID != "send" || events[1].Status != "completed" || events[1].Result != "v2" {
 		t.Fatalf("sendInput observations: %+v", events)
+	}
+}
+
+func TestCodexSubagentOperationDetailsAndFailure(t *testing.T) {
+	c, owner := subagentTurn(t)
+	c.receiveLocked("item/completed", []byte(`{"threadId":"thread-1","turnId":"turn-1","item":{"type":"collabAgentToolCall","id":"dispatch","tool":"spawnAgent","receiverThreadIds":["child"],"prompt":"private"}}`))
+	c.receiveLocked("turn/started", []byte(`{"threadId":"child","turn":{"id":"ct","status":"inProgress"}}`))
+	subagentItems(t, owner)
+	const edit = `{"threadId":"child","turnId":"ct","item":{"id":"local","type":"fileChange","changes":[{"path":"/private/app.go","diff":"private"}]}}`
+	c.receiveLocked("item/started", []byte(edit))
+	c.receiveLocked("item/completed", []byte(edit))
+	c.receiveLocked("item/completed", []byte(edit))
+	c.receiveLocked("item/completed", []byte(`{"threadId":"child","turnId":"ct","item":{"id":"cmd","type":"commandExecution","command":"private","exitCode":1,"commandActions":[{"type":"read","path":"/private/README","command":"private"}]}}`))
+	c.receiveLocked("turn/completed", []byte(`{"threadId":"child","turn":{"id":"ct","status":"failed","error":{"message":"limit reached","additionalDetails":"private"}}}`))
+	got := subagentItems(t, owner)
+	if len(got) != 4 || got[3].Status != "failed" || got[3].Failure != "limit reached" || got[3].Operation != nil {
+		t.Fatalf("missing details %+v", got)
+	}
+	for i, want := range []acpmeta.SubagentOperation{
+		{ID: "local", Kind: "edit", Status: "running", File: "app.go"},
+		{ID: "local", Kind: "edit", Status: "completed", File: "app.go"},
+		{ID: "cmd", Kind: "read", Status: "failed", File: "README"},
+	} {
+		if got[i].Operation == nil || *got[i].Operation != want {
+			t.Fatalf("operation %d: %+v", i, got[i].Operation)
+		}
+	}
+}
+
+func TestCodexSubagentRecoveryFromTurnItems(t *testing.T) {
+	c, owner := subagentTurn(t)
+	c.receiveLocked("item/completed", []byte(`{"threadId":"thread-1","turnId":"turn-1","item":{"type":"collabAgentToolCall","id":"spawn","tool":"spawnAgent","receiverThreadIds":["child"]}}`))
+	c.receiveLocked("turn/started", []byte(`{"threadId":"child","turn":{"id":"ct","status":"inProgress"}}`))
+	subagentItems(t, owner)
+	c.receiveLocked("turn/completed", []byte(`{"threadId":"child","turn":{"id":"ct","status":"completed","items":[{"type":"commandExecution","id":"read","status":"completed","command":"private","commandActions":[{"type":"read","path":"private/main.go"}]},{"type":"fileChange","id":"pending","status":"inProgress"},{"type":"agentMessage","phase":"final_answer","text":"reviewed"}]}}`))
+	got := subagentItems(t, owner)
+	if len(got) != 2 || got[0].Operation == nil || got[0].Operation.File != "main.go" || got[0].Operation.Status != "completed" || got[1].Result != "reviewed" || got[1].Operation != nil {
+		t.Fatalf("bad recovered operations %+v", got)
+	}
+}
+
+func TestCodexSubagentWaitBeforeChildTurnOutcome(t *testing.T) {
+	c, owner := subagentTurn(t)
+	c.receiveLocked("item/completed", []byte(`{"threadId":"thread-1","turnId":"turn-1","item":{"type":"collabAgentToolCall","id":"spawn","tool":"spawnAgent","receiverThreadIds":["child"]}}`))
+	c.receiveLocked("turn/started", []byte(`{"threadId":"child","turn":{"id":"ct","status":"inProgress"}}`))
+	c.receiveLocked("item/completed", []byte(`{"threadId":"child","turnId":"ct","item":{"type":"agentMessage","phase":"final_answer","text":"verified"}}`))
+	subagentItems(t, owner)
+	c.receiveLocked("item/completed", []byte(`{"threadId":"thread-1","turnId":"turn-1","item":{"type":"collabAgentToolCall","id":"wait","tool":"wait","receiverThreadIds":["child"],"agentsStates":{"child":{"status":"completed"}}}}`))
+	c.receiveLocked("turn/completed", []byte(`{"threadId":"child","turn":{"id":"ct","status":"failed","items":[{"type":"commandExecution","id":"foreign","status":"failed"}]}}`))
+	c.receiveLocked("turn/completed", []byte(`{"threadId":"child","turn":{"id":"wrong","status":"completed","items":[{"type":"commandExecution","id":"foreign","status":"completed"}]}}`))
+	c.receiveLocked("turn/completed", []byte(`{"threadId":"child","turn":{"id":"ct","status":"completed","items":[{"type":"commandExecution","id":"only","status":"completed"}]}}`))
+	c.receiveLocked("turn/completed", []byte(`{"threadId":"child","turn":{"id":"ct","status":"completed","items":[{"type":"commandExecution","id":"replay","status":"completed"}]}}`))
+	got := subagentItems(t, owner)
+	if len(got) != 2 || got[0].Result != "verified" || got[1].Operation == nil || got[1].Operation.ID != "only" || got[1].Status != "completed" || got[1].Result != "verified" {
+		t.Fatalf("late tool or answer lost: %+v", got)
 	}
 }

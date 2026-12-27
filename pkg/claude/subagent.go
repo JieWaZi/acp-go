@@ -55,7 +55,7 @@ func (tool *toolRecord) captureLaunch(block protocol.ContentBlock) {
 			launch.hidden = tool.launch.hidden
 			launch.Background = launch.Background || tool.launch.Background
 			launch.Name = shortLabel(firstString(launch.Name, launch.Description))
-			launch.Description = ""
+			launch.Description = shortLabel(launch.Description)
 			launch.Role = shortLabel(launch.Role)
 			launch.Model = shortLabel(launch.Model)
 			tool.launch = &launch
@@ -99,6 +99,7 @@ func (s *session) identifyChildLocked(t *taskRecord, id, parentID, kind, role st
 		tool.launch.id = id
 		parentID = firstString(tool.owner.agent, parentID)
 		t.child.Name = firstString(t.child.Name, tool.launch.Name)
+		t.child.Task = firstString(t.child.Task, tool.launch.Description)
 		t.child.Model = firstString(t.child.Model, tool.launch.Model)
 		role = firstString(role, tool.launch.Role)
 	} else if t.child.ID == "" && kind == "" && role == "" {
@@ -144,7 +145,11 @@ func (s *session) emitTaskLocked(t *taskRecord, status, activity, summary string
 	t.child.Status = status
 	child := t.child
 	child.Activity = activity
-	child.Result = summary
+	if status == "failed" || status == "cancelled" {
+		child.Failure = summary
+	} else if status == "completed" {
+		child.Result = summary
+	}
 	scope := t.scope
 	if t.reportScope.NativeInvocationID != "" {
 		scope = t.reportScope
@@ -159,12 +164,20 @@ func (s *session) childToolMetaLocked(record *toolRecord, meta map[string]any) m
 		return meta
 	}
 	owner := record.owner
+	activity := record.name
+	if record.operation != nil {
+		activity = record.operation.Kind
+	}
 	task := s.nativeTasks[owner.agent]
 	if task == nil && owner.agent == "" {
 		if launch := s.findToolLocked(owner.parent, "", nil); launch != nil && launch.launch != nil {
 			task = s.nativeTasks[launch.launch.id]
 			if task == nil {
-				return acpmeta.WithSubagent(meta, acpmeta.Subagent{ID: owner.parent, ToolCallID: owner.parent, Activity: record.name, Status: "delegated", ChildTool: true, DelegationOnly: true})
+				return acpmeta.WithSubagent(meta, acpmeta.Subagent{
+					ID: owner.parent, ToolCallID: owner.parent, Name: launch.launch.Name,
+					Task: launch.launch.Description, Role: launch.launch.Role, Model: launch.launch.Model,
+					Activity: activity, Operation: record.operation, Status: "delegated", ChildTool: true, DelegationOnly: true,
+				})
 			}
 		}
 	}
@@ -172,8 +185,9 @@ func (s *session) childToolMetaLocked(record *toolRecord, meta map[string]any) m
 		return meta
 	}
 	child := task.child
-	child.Activity = record.name
+	child.Activity = activity
 	child.ChildTool = true
+	child.Operation = record.operation
 	if child.Status == "" {
 		child.Status = "running"
 	}
@@ -202,7 +216,7 @@ func (s *session) observeLaunchResultLocked(tool *toolRecord, block protocol.Con
 		return
 	}
 	id := firstString(result.AgentID, launch.id)
-	child := acpmeta.Subagent{ID: id, ToolCallID: block.ToolUseID, ParentID: tool.owner.agent, Name: launch.Name, Role: launch.Role, Model: launch.Model}
+	child := acpmeta.Subagent{ID: id, ToolCallID: block.ToolUseID, ParentID: tool.owner.agent, Name: launch.Name, Task: launch.Description, Role: launch.Role, Model: launch.Model}
 	if id == "" {
 		child.ID = block.ToolUseID
 		child.DelegationOnly = true
@@ -215,7 +229,12 @@ func (s *session) observeLaunchResultLocked(tool *toolRecord, block protocol.Con
 			return
 		}
 		if t := s.nativeTasks[id]; t != nil {
-			if !t.visibleChild() || t.tool != block.ToolUseID || t.scope != tool.owner.scope || t.generation > 1 || t.phase == taskEnded {
+			if !t.visibleChild() || t.tool != block.ToolUseID || t.scope != tool.owner.scope || t.generation > 1 {
+				return
+			}
+			// A completed task patch can precede the original launcher's
+			// structured answer. Do not reopen a terminal or a restarted run.
+			if t.phase == taskEnded && (t.child.Status != "completed" || result.Status != "completed" || result.AgentID != id) {
 				return
 			}
 			child = t.child
@@ -226,12 +245,13 @@ func (s *session) observeLaunchResultLocked(tool *toolRecord, block protocol.Con
 		switch result.Status {
 		case "completed":
 			child.Status = "completed"
+			var text []string
 			for _, part := range result.Content {
-				if part.Type == "text" {
-					child.Result = part.Text
-					break
+				if part.Type == "text" && part.Text != "" {
+					text = append(text, part.Text)
 				}
 			}
+			child.Result = strings.Join(text, "\n")
 		case "failed", "stopped", "killed":
 			child.Status = childStatus(result.Status)
 		case "async_launched":

@@ -351,6 +351,12 @@ func (c *Client) runPrompt(t *turn, request acp.PromptRequest, options agentclie
 			t.session.toolOwners[acp.ToolCallId(child.ToolCallID)] != t.scope.NativeInvocationID {
 			continue
 		}
+		// A swarm may return multiple child identities for one verified dispatch.
+		// Each inherits only its public task label, never the input or template.
+		if launch := t.session.children[child.ToolCallID]; child.Task == "" && launch != nil && launch.scope == t.scope &&
+			launch.agent.DelegationOnly && launch.agent.ToolCallID == child.ToolCallID {
+			child.Task = launch.agent.Task
+		}
 		note := acp.SessionNotification{SessionId: t.session.id, Meta: acpmeta.WithSubagent(nil, child)}
 		size, err := json.Marshal(note.Meta)
 		if err == nil {

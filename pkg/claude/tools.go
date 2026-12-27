@@ -27,6 +27,8 @@ type toolRecord struct {
 	owner toolOwner
 	// name is the exact native tool identifier.
 	name string
+	// operation is a child-local summary, retained for progress and result snapshots.
+	operation *acpmeta.SubagentOperation
 	// completed fences duplicate native results.
 	completed bool
 	// other links a different owner with the same native tool ID.
@@ -307,6 +309,14 @@ func (s *session) startToolLocked(owner toolOwner, block protocol.ContentBlock) 
 	record.captureLaunch(block)
 	s.toolCount++
 	s.tools[block.ID] = record
+	locations := toolLocations(block.Input)
+	kind := toolKind(block.Name)
+	if owner.agent != "" || owner.parent != "" {
+		record.operation = &acpmeta.SubagentOperation{ID: block.ID, Kind: string(kind), Status: "running"}
+		if len(locations) == 1 {
+			record.operation.File = acpmeta.SubagentFile(locations[0].Path)
+		}
+	}
 	meta := map[string]any{"claude.tool": block.Name}
 	if owner.parent != "" {
 		meta["claude.parent_tool_use_id"] = owner.parent
@@ -315,8 +325,8 @@ func (s *session) startToolLocked(owner toolOwner, block protocol.ContentBlock) 
 		meta["claude.task_id"] = owner.agent
 	}
 	s.sendToolLocked(owner, acp.StartToolCall(acp.ToolCallId(block.ID), block.Name,
-		acp.WithStartKind(toolKind(block.Name)), acp.WithStartStatus(acp.ToolCallStatusInProgress),
-		acp.WithStartRawInput(jsonValue(block.Input)), acp.WithStartLocations(toolLocations(block.Input))), s.childToolMetaLocked(record, meta))
+		acp.WithStartKind(kind), acp.WithStartStatus(acp.ToolCallStatusInProgress),
+		acp.WithStartRawInput(jsonValue(block.Input)), acp.WithStartLocations(locations)), s.childToolMetaLocked(record, meta))
 	if block.Name == "TodoWrite" && owner.parent == "" && owner.agent == "" {
 		value := decodeOptional[struct {
 			Todos []struct {
@@ -358,6 +368,9 @@ func (s *session) toolResultsLocked(m *protocol.UserMessage) {
 					content = append(content, acp.ToolContent(acp.TextBlock(part.Text)))
 				}
 			}
+		}
+		if record.operation != nil {
+			record.operation.Status = string(status)
 		}
 		meta := s.childToolMetaLocked(record, nil)
 		if record.launch != nil {
@@ -463,6 +476,9 @@ func (s *session) taskUpdateLocked(m *protocol.TaskMessage) {
 		s.fenceLegacyOpeningLocked()
 	}
 	if task.visibleChild() {
+		if m.Subtype == "task_started" {
+			task.child.Task = firstString(shortLabel(m.Description), task.child.Task)
+		}
 		summary := ""
 		if terminal && m.Subtype == "task_notification" {
 			summary = m.Summary

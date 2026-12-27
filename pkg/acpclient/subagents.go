@@ -20,8 +20,8 @@ type childSession struct {
 	agent acpmeta.Subagent
 	// runs distinguishes explicit resumption of an idle ACP session.
 	runs int
-	// tools records announced operations. False tombstones prevent late progress from restoring authority.
-	tools map[string]bool
+	// tools retains terminal tombstones. Late progress cannot restore permission.
+	tools map[string]acpmeta.SubagentOperation
 	// restricted blocks reverse requests from children with different roots.
 	restricted bool
 }
@@ -59,8 +59,11 @@ func childTerminal(status string) bool {
 	return status == "completed" || status == "cancelled" || status == "failed"
 }
 
-func (c *Client) observeChildLocked(s *session, ch *childSession, size int) {
-	note := acp.SessionNotification{SessionId: s.id, Meta: acpmeta.WithSubagent(nil, ch.agent)}
+func (c *Client) observeChildLocked(s *session, ch *childSession, op *acpmeta.SubagentOperation, size int) {
+	// Do not attach the previous operation to unrelated state or tool updates.
+	agent := ch.agent
+	agent.Operation = op
+	note := acp.SessionNotification{SessionId: s.id, Meta: acpmeta.WithSubagent(nil, agent)}
 	if p := c.opening; p != nil && p.session == s && p.replay {
 		c.applyOpeningUpdate(p, receivedUpdate{id: s.id, note: note, size: size})
 		return
@@ -165,12 +168,16 @@ func (c *Client) applyChildLocked(event SubagentEvent, standard bool, raw json.R
 	if a.Role != "" || a.ClearRole {
 		ch.agent.Role, ch.agent.ClearRole = a.Role, a.ClearRole
 	}
+	if a.Task != "" {
+		ch.agent.Task = a.Task
+	}
 	if a.Model != "" {
 		ch.agent.Model = a.Model
 	}
 	if a.ToolCallID != "" && ch.agent.ToolCallID == "" {
 		ch.agent.ToolCallID = a.ToolCallID
 	}
+	var op *acpmeta.SubagentOperation
 	if !childTerminal(ch.agent.Status) {
 		if a.Status != "" {
 			ch.agent.Status = a.Status
@@ -178,19 +185,22 @@ func (c *Client) applyChildLocked(event SubagentEvent, standard bool, raw json.R
 		if a.Activity != "" {
 			ch.agent.Activity = a.Activity
 		}
+		if a.Failure != "" && (a.Status == "failed" || a.Status == "cancelled") {
+			ch.agent.Failure = a.Failure
+		}
 		if a.Result != "" {
 			ch.agent.Result = a.Result
 		}
 		if len(event.Update) > 0 {
-			var projected SubagentFrame
+			projected := SubagentFrame{Raw: event.Update}
 			if json.Unmarshal(event.Update, &projected) == nil {
-				ch.activity(projected)
+				op = ch.activity(projected)
 			}
 		}
 	}
 	ch.agent, _ = acpmeta.ReadSubagent(acpmeta.WithSubagent(nil, ch.agent))
-	if ch.agent != prev && !event.Dispatch {
-		c.observeChildLocked(s, ch, size)
+	if (ch.agent != prev || op != nil) && !event.Dispatch {
+		c.observeChildLocked(s, ch, op, size)
 	}
 	return ch
 }
@@ -207,7 +217,7 @@ func (ch *childSession) updateRoots(raw json.RawMessage, root string) {
 	}
 }
 
-func (ch *childSession) activity(f SubagentFrame) {
+func (ch *childSession) activity(f SubagentFrame) *acpmeta.SubagentOperation {
 	if f.Kind == "config_option_update" {
 		var opts []acp.SessionConfigOption
 		if json.Unmarshal(f.ConfigOptions, &opts) == nil {
@@ -217,27 +227,44 @@ func (ch *childSession) activity(f SubagentFrame) {
 		}
 	}
 	if f.Kind != "tool_call" && f.Kind != "tool_call_update" || !validChildID(f.ToolID) {
-		return
+		return nil
 	}
-	active, known := ch.tools[f.ToolID]
-	if known && !active || !known && len(ch.tools) >= 128 {
-		return
+	previous, known := ch.tools[f.ToolID]
+	if known && previous.Status != "running" || !known && len(ch.tools) >= 128 {
+		return nil
+	}
+	op := previous
+	switch f.Status {
+	case "completed", "failed":
+		op.Status = f.Status
+	case "cancelled", "canceled":
+		op.Status = "cancelled"
+	default:
+		if !known && f.Kind != "tool_call" {
+			return nil
+		}
+		op.Status = "running"
+	}
+	op.ID = f.ToolID
+	if kind := childOperation(f.ToolKind); kind != "" {
+		op.Kind = kind
+	}
+	if op.Kind == "" {
+		op.Kind = "other"
+	}
+	if op.File == "" {
+		op.File = f.fileHint()
 	}
 	if ch.tools == nil {
-		ch.tools = make(map[string]bool)
+		ch.tools = make(map[string]acpmeta.SubagentOperation)
 	}
-	switch f.Status {
-	case "completed", "failed", "cancelled", "canceled":
-		ch.tools[f.ToolID] = false
-		return
+	ch.tools[f.ToolID] = op
+	// An orphan terminal must fence later starts, but isn't proof of prior work.
+	if previous == op || !known && f.Kind != "tool_call" {
+		return nil
 	}
-	if !known && f.Kind != "tool_call" {
-		return
-	}
-	ch.tools[f.ToolID] = true
-	if op := childOperation(f.ToolKind); op != "" {
-		ch.agent.Activity = op
-	}
+	ch.agent.Activity = op.Kind
+	return &op
 }
 
 func (c *Client) routeChildLocked(f SubagentFrame, event SubagentEvent, handled bool, size int) bool {
@@ -255,9 +282,9 @@ func (c *Client) routeChildLocked(f SubagentFrame, event SubagentEvent, handled 
 	if s, ch := c.childOwnerLocked(f.SessionID); ch != nil {
 		prev := ch.agent
 		if !childTerminal(prev.Status) {
-			ch.activity(f)
-			if ch.agent != prev {
-				c.observeChildLocked(s, ch, size)
+			op := ch.activity(f)
+			if ch.agent != prev || op != nil {
+				c.observeChildLocked(s, ch, op, size)
 			}
 		}
 		return true
@@ -270,7 +297,7 @@ func (c *Client) linkSessionRefsLocked(t *turn, refs []acp.SessionId, toolID str
 		ch := t.session.childIDs[id]
 		if ch != nil && ch.scope == t.scope && ch.agent.ParentID == "" && ch.agent.ToolCallID == "" && validChildID(toolID) {
 			ch.agent.ToolCallID = toolID
-			c.observeChildLocked(t.session, ch, size)
+			c.observeChildLocked(t.session, ch, nil, size)
 		}
 	}
 }
