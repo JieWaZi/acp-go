@@ -74,6 +74,24 @@ func (t *taskRecord) visibleChild() bool {
 	return !t.ambient && !t.excluded && t.child.ID != "" && (t.scope.NativeInvocationID != "" || t.reportScope.NativeInvocationID != "")
 }
 
+func (t *taskRecord) ownsDispatch(id string) bool {
+	return t.tool == id && t.toolGeneration == t.generation
+}
+
+// Parent-only frames have no task generation. After a restart only a fresh
+// dispatch can prove which run owns their activity, results and permissions.
+func (s *session) staleParentToolLocked(owner toolOwner) bool {
+	if owner.parent == "" || owner.agent != "" {
+		return false
+	}
+	parent := s.findToolLocked(owner.parent, "", nil)
+	if parent == nil || parent.launch == nil {
+		return false
+	}
+	task := s.nativeTasks[parent.launch.id]
+	return task != nil && task.generation > 1 && !task.ownsDispatch(owner.parent)
+}
+
 func (s *session) identifyChildLocked(t *taskRecord, id, parentID, kind, role string) {
 	tool := s.findToolLocked(t.tool, parentID, nil)
 	if t.ambient || t.excluded {
@@ -229,11 +247,11 @@ func (s *session) observeLaunchResultLocked(tool *toolRecord, block protocol.Con
 			return
 		}
 		if t := s.nativeTasks[id]; t != nil {
-			if !t.visibleChild() || t.tool != block.ToolUseID || t.scope != tool.owner.scope || t.generation > 1 {
+			if !t.visibleChild() || !t.ownsDispatch(block.ToolUseID) || t.scope != tool.owner.scope {
 				return
 			}
 			// A completed task patch can precede the original launcher's
-			// structured answer. Do not reopen a terminal or a restarted run.
+			// structured answer. Do not reopen a terminal run.
 			if t.phase == taskEnded && (t.child.Status != "completed" || result.Status != "completed" || result.AgentID != id) {
 				return
 			}

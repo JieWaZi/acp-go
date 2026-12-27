@@ -570,13 +570,13 @@ func TestMaxTurnsKeepsNativeFailureStatusAndACPStopReason(t *testing.T) {
 }
 
 func TestLegacyReplayAcknowledgesOnlyExactHostInput(t *testing.T) {
-	for _, mode := range []string{"legacy-echo-current", "legacy-echo-early", "legacy-echo-foreign", "legacy-echo-provider", "legacy-echo-provider-origin", "legacy-echo-background"} {
+	for _, mode := range []string{"replay-226-success", "legacy-echo-current", "legacy-echo-early", "legacy-echo-foreign", "legacy-echo-provider", "legacy-echo-provider-origin", "legacy-echo-background"} {
 		t.Run(mode, func(t *testing.T) {
 			client, _, ctx := startMode(t, agentclient.HostCallbacks{}, mode, nil)
 			promptCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 			defer cancel()
 			first := receive(t, promptCtx, launchPrompt(t, client, promptCtx, "legacy prompt"))
-			if mode == "legacy-echo-current" || mode == "legacy-echo-early" {
+			if mode == "replay-226-success" || mode == "legacy-echo-current" || mode == "legacy-echo-early" {
 				for _, result := range []agentclient.PromptResult{first, receive(t, promptCtx, launchPrompt(t, client, promptCtx, "legacy follow-up"))} {
 					if result.Receipt.Admission != agentclient.AdmissionConfirmed || result.Outcome == nil ||
 						result.Outcome.Turn.Origin != acpmeta.NativeTurnOriginHost || result.Outcome.Turn.Status != acpmeta.NativeTurnCompleted ||
@@ -659,5 +659,28 @@ func TestLegacyReplayRejectsKnownTaskWithoutBackgroundSnapshot(t *testing.T) {
 	receive(t, ctx, ready)
 	if _, err := client.ReservePrompt(ctx, client.prompt("overlapping prompt"), agentclient.PromptOptions{}); err == nil {
 		t.Fatal("legacy prompt overlapped an already reported native task")
+	}
+}
+
+func TestClaude226ReplaySettlesDeniedRequest(t *testing.T) {
+	for _, mode := range []string{"replay-226-denied", "replay-226-foreign"} {
+		t.Run(mode, func(t *testing.T) {
+			client, _, ctx := startMode(t, agentclient.HostCallbacks{}, mode, nil)
+			promptCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			r := receive(t, promptCtx, launchPrompt(t, client, promptCtx, "test"))
+			if mode == "replay-226-foreign" {
+				if r.Outcome != nil || r.Receipt.Admission != agentclient.AdmissionUnknown || r.Receipt.OperationError == nil || errors.Is(r.Receipt.OperationError, context.DeadlineExceeded) {
+					t.Fatalf("foreign replay not rejected promptly: %+v", r)
+				}
+				return
+			}
+			var failure *acp.RequestError
+			if r.Receipt.Admission != agentclient.AdmissionConfirmed || r.Outcome == nil || r.Outcome.Turn.Origin != acpmeta.NativeTurnOriginHost ||
+				r.Outcome.Turn.Status != acpmeta.NativeTurnFailed || r.Outcome.FinalMessage != nil || !errors.As(r.Outcome.NativeFailure, &failure) ||
+				failure.Code != acp.NewAuthRequired(nil).Code || !strings.Contains(failure.Message, "403") {
+				t.Fatalf("denial did not reach original host input: %+v", r)
+			}
+		})
 	}
 }

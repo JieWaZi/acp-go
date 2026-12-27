@@ -30,6 +30,8 @@ func TestClaudeFixture(t *testing.T) {
 			version := "2.1.309"
 			if strings.HasPrefix(f.mode, "legacy-echo-") {
 				version = "2.1.159"
+			} else if strings.HasPrefix(f.mode, "replay-226-") {
+				version = "2.1.226"
 			}
 			fmt.Fprintln(os.Stdout, version+" (Claude Code)")
 			os.Exit(0)
@@ -424,7 +426,19 @@ func (f *fixture) user(frame fixtureFrame) {
 	}
 	f.active = frame.UUID
 	switch f.mode {
-	case "legacy-echo-current", "legacy-echo-early", "legacy-echo-foreign", "legacy-echo-provider", "legacy-echo-provider-origin", "legacy-echo-background", "legacy-echo-held":
+	case "replay-226-denied", "replay-226-foreign":
+		// Captured with Claude Code 2.1.226 against a local /v1/messages 403.
+		id := frame.UUID
+		if f.mode == "replay-226-foreign" {
+			id = "00000000-0000-4000-8000-000000000001"
+		}
+		f.emit(map[string]any{"type": "user", "uuid": id, "isReplay": true, "parent_tool_use_id": nil,
+			"message": map[string]any{"role": "user", "content": "test"}})
+		f.emit(map[string]any{"type": "assistant", "uuid": "denied-assistant", "error": "authentication_failed", "is_api_error_message": true, "parent_tool_use_id": nil,
+			"message": map[string]any{"model": "<synthetic>", "content": []any{map[string]any{"type": "text", "text": "denied"}}}})
+		f.emit(map[string]any{"type": "result", "subtype": "success", "uuid": "denied-result", "is_error": true, "api_error_status": 403,
+			"result": "API Error: 403 access denied", "stop_reason": "stop_sequence"})
+	case "replay-226-success", "legacy-echo-current", "legacy-echo-early", "legacy-echo-foreign", "legacy-echo-provider", "legacy-echo-provider-origin", "legacy-echo-background", "legacy-echo-held":
 		f.emit(map[string]any{"type": "system", "subtype": "session_state_changed", "state": "running"})
 		echoID := frame.UUID
 		if f.mode == "legacy-echo-foreign" {

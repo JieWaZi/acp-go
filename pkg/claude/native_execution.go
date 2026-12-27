@@ -19,10 +19,10 @@ type nativeOpening struct {
 	recovery  string
 }
 
-// Claude 2.1.159 has no native turn input IDs. Its stream-json replay
-// acknowledges the exact host UUID instead, without identifying a queue slot.
+// These verified builds omit turn input IDs. Their stream-json replay
+// acknowledges the exact host UUID without identifying a queue slot.
 func (c *Client) usesLegacyReplay() bool {
-	return c.version == "2.1.159"
+	return c.version == "2.1.159" || c.version == "2.1.226"
 }
 
 func (s *session) observeLegacyEchoLocked(message *protocol.UserMessage) {

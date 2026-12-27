@@ -15,6 +15,8 @@ type subagentThread struct {
 	scope agentclient.Scope
 	// drained orders late delivery after all foreground observations.
 	drained <-chan struct{}
+	// generation distinguishes separate runs on a reused receiver thread.
+	generation uint64
 	// turn is the confirmed native turn on the child thread.
 	turn string
 	// turnSettled fences replays of turn/completed independently of an earlier parent wait.
@@ -23,6 +25,10 @@ type subagentThread struct {
 	final string
 	// operations holds only sanitized tool summaries and terminal tombstones.
 	operations map[string]acpmeta.SubagentOperation
+	// collabReceivers belongs only to this child turn, even if its tool IDs overlap the root's.
+	collabReceivers collabTargets
+	// collabCompleted fences duplicate nested receipts without adding tools to the root.
+	collabCompleted map[string]bool
 	// latest holds a bounded snapshot for duplicate and stale progress suppression.
 	latest acpmeta.Subagent
 }
@@ -36,26 +42,72 @@ type childDelivery struct {
 	notification acp.SessionNotification
 }
 
-// Some wait completions omit the targets announced on item/started. Only
-// consult states for receivers of this exact native tool on the bound turn.
-func (t *turn) mergeReceivers(item *protocol.ThreadItem, complete bool) {
+type collabTarget struct {
+	// id is the receiver named by the opening tool item.
+	id string
+	// generation pins a wait to the receiver's run when it began.
+	generation uint64
+}
+
+type collabTargets map[string][]collabTarget
+
+// Sparse completions can omit receivers. Keep the opening order and reject
+// both implicit and repeated targets when a newer run has replaced them.
+func (targets *collabTargets) merge(s *session, sender string, item *protocol.ThreadItem, complete bool) bool {
+	if item.ID == "" || len(item.ID) > maxNativeIDBytes || item.SenderThreadID != nil && *item.SenderThreadID != sender {
+		return false
+	}
+	pending := (*targets)[item.ID]
 	if complete {
-		item.ReceiverThreadIDS = append(t.collabReceivers[item.ID], item.ReceiverThreadIDS...)
-		delete(t.collabReceivers, item.ID)
-		return
+		delete(*targets, item.ID)
+		if len(pending) == 0 {
+			return true
+		}
+		seen := make(map[string]bool, len(pending))
+		ids := make([]string, 0, len(pending)+len(item.ReceiverThreadIDS))
+		for _, target := range pending {
+			if seen[target.id] {
+				continue
+			}
+			seen[target.id] = true
+			if current := s.subagents[target.id]; target.generation != 0 && (current == nil || current.generation != target.generation) {
+				continue
+			}
+			ids = append(ids, target.id)
+		}
+		for _, id := range item.ReceiverThreadIDS {
+			if !seen[id] {
+				ids = append(ids, id)
+			}
+		}
+		item.ReceiverThreadIDS = ids
+		return true
 	}
-	if item.SenderThreadID != nil && *item.SenderThreadID != string(t.session.id) ||
-		len(item.ID) > maxNativeIDBytes || len(item.ReceiverThreadIDS) > maxPendingUpdates || len(t.collabReceivers) >= maxPendingUpdates {
-		return
+	if len(item.ReceiverThreadIDS) > maxPendingUpdates || len(*targets) >= maxPendingUpdates {
+		return true
 	}
-	if t.collabReceivers == nil {
-		t.collabReceivers = make(map[string][]string)
+	if *targets == nil {
+		*targets = make(collabTargets)
 	}
 	for _, id := range item.ReceiverThreadIDS {
-		if len(id) <= maxNativeIDBytes && len(t.collabReceivers[item.ID]) < maxPendingUpdates {
-			t.collabReceivers[item.ID] = append(t.collabReceivers[item.ID], id)
+		if id == "" || len(id) > maxNativeIDBytes || len(pending) >= maxPendingUpdates {
+			continue
 		}
+		target := collabTarget{id: id}
+		switch value(item.Tool) {
+		case "wait", "closeAgent", "sendInput":
+			// A first observation registers generation one during this same item.
+			target.generation = 1
+			if current := s.subagents[id]; current != nil {
+				target.generation = current.generation
+			}
+		}
+		pending = append(pending, target)
 	}
+	if len(pending) != 0 {
+		(*targets)[item.ID] = pending
+	}
+	return true
 }
 
 func (c *Client) childThreadLocked(id string) (*session, *subagentThread) {
@@ -95,7 +147,9 @@ func (c *Client) observeSubagentsLocked(s *session, scope agentclient.Scope, dra
 			s.subagents = make(map[string]*subagentThread)
 		}
 		next := acpmeta.Subagent{ID: id, ParentID: parent}
+		generation := uint64(1)
 		if child != nil {
+			generation = child.generation + 1
 			// A replay of the old turn must not claim the next dispatch before
 			// its matching turn/started arrives.
 			if child.turn != "" {
@@ -104,7 +158,7 @@ func (c *Client) observeSubagentsLocked(s *session, scope agentclient.Scope, dra
 			next.Name, next.Role, next.Model = child.latest.Name, child.latest.Role, child.latest.Model
 			next.RunID = item.ID
 		}
-		child = &subagentThread{scope: scope, drained: drained, latest: next}
+		child = &subagentThread{scope: scope, drained: drained, generation: generation, latest: next}
 		s.subagents[id] = child
 		return child
 	}
@@ -264,7 +318,19 @@ func (c *Client) receiveSubagentLocked(method string, event turnEvent) {
 			}
 			return
 		case protocol.CollabAgentToolCall, protocol.SubAgentActivity:
-			c.observeSubagentsLocked(s, child.scope, child.drained, next.ID, item, method == protocol.MethodItemCompleted)
+			complete := method == protocol.MethodItemCompleted
+			if item.Type == protocol.CollabAgentToolCall {
+				if child.collabCompleted[item.ID] || !child.collabReceivers.merge(s, next.ID, &item, complete) {
+					return
+				}
+				if complete && len(child.collabCompleted) < maxPendingUpdates {
+					if child.collabCompleted == nil {
+						child.collabCompleted = make(map[string]bool)
+					}
+					child.collabCompleted[item.ID] = true
+				}
+			}
+			c.observeSubagentsLocked(s, child.scope, child.drained, next.ID, item, complete)
 			return
 		default:
 			next.Operation = child.operation(item, method == protocol.MethodItemCompleted)
@@ -311,6 +377,8 @@ func (c *Client) receiveSubagentLocked(method string, event turnEvent) {
 			}
 		}
 		child.turnSettled = true
+		child.collabReceivers = nil
+		child.collabCompleted = nil
 		child.final = ""
 		// Some bridges report tool outcomes only inside the completed turn.
 		// A pending item cannot be called successful merely because the turn ended.

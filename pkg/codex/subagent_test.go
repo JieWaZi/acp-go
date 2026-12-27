@@ -224,3 +224,57 @@ func TestCodexSubagentWaitBeforeChildTurnOutcome(t *testing.T) {
 		t.Fatalf("late tool or answer lost: %+v", got)
 	}
 }
+
+func TestCodexSubagentNestedWaitUsesStartedTargets(t *testing.T) {
+	c, owner := subagentTurn(t)
+	c.receiveLocked("item/completed", []byte(`{"threadId":"thread-1","turnId":"turn-1","item":{"type":"collabAgentToolCall","id":"dispatch","tool":"spawnAgent","receiverThreadIds":["a"]}}`))
+	c.receiveLocked("turn/started", []byte(`{"threadId":"a","turn":{"id":"ta","status":"inProgress"}}`))
+	c.receiveLocked("item/completed", []byte(`{"threadId":"a","turnId":"ta","item":{"type":"collabAgentToolCall","id":"childdispatch","tool":"spawnAgent","senderThreadId":"a","receiverThreadIds":["b"],"agentsStates":{"b":{"status":"running"}}}}`))
+	c.receiveLocked("item/started", []byte(`{"threadId":"a","turnId":"ta","item":{"type":"collabAgentToolCall","id":"wait-b","tool":"wait","senderThreadId":"a","receiverThreadIds":["b"]}}`))
+	c.receiveLocked("item/completed", []byte(`{"threadId":"a","turnId":"ta","item":{"type":"collabAgentToolCall","id":"wait-b","tool":"wait","senderThreadId":"foreign","agentsStates":{"b":{"status":"failed"}}}}`))
+	c.receiveLocked("item/completed", []byte(`{"threadId":"a","turnId":"ta","item":{"type":"collabAgentToolCall","id":"wait-b","tool":"wait","senderThreadId":"a","agentsStates":{"b":{"status":"completed","message":"done"}}}}`))
+	for _, x := range subagentItems(t, owner) {
+		if x.ParentID == "a" && x.ID == "b" && x.Status == "completed" && x.Result == "done" {
+			return
+		}
+	}
+	t.Fatal("nested completion missing")
+}
+
+func TestCodexSubagentNestedWaitAcrossResume(t *testing.T) {
+	c, o := subagentTurn(t)
+	c.receiveLocked("item/completed", []byte(`{"threadId":"thread-1","turnId":"turn-1","item":{"type":"collabAgentToolCall","id":"dispatch","tool":"spawnAgent","receiverThreadIds":["a"]}}`))
+	c.receiveLocked("turn/started", []byte(`{"threadId":"a","turn":{"id":"ta","status":"inProgress"}}`))
+	send := func(m, i string) {
+		c.receiveLocked(m, []byte(`{"threadId":"a","turnId":"ta","item":{"type":"collabAgentToolCall","senderThreadId":"a",`+i+`}}`))
+	}
+	send("item/completed", `"id":"launch","tool":"spawnAgent","receiverThreadIds":["b"],"agentsStates":{"b":{"status":"running"}}`)
+	send("item/started", `"id":"wait-old","tool":"wait","receiverThreadIds":["b"]`)
+	send("item/started", `"id":"wait-explicit","tool":"wait","receiverThreadIds":["b"]`)
+	send("item/completed", `"id":"prior","tool":"wait","receiverThreadIds":["b"],"agentsStates":{"b":{"status":"running"}}`)
+	c.receiveLocked("turn/started", []byte(`{"threadId":"b","turn":{"id":"tb","status":"inProgress"}}`))
+	c.receiveLocked("turn/completed", []byte(`{"threadId":"b","turn":{"id":"tb","status":"completed"}}`))
+	send("item/completed", `"id":"resume","tool":"resumeAgent","receiverThreadIds":["b"],"agentsStates":{"b":{"status":"running"}}`)
+	subagentItems(t, o)
+	send("item/completed", `"id":"wait-old","tool":"wait","agentsStates":{"b":{"status":"completed","message":"old result"}}`)
+	send("item/completed", `"id":"wait-explicit","tool":"wait","receiverThreadIds":["b"],"agentsStates":{"b":{"status":"completed","message":"repeated target"}}`)
+	send("item/completed", `"id":"prior","tool":"wait","receiverThreadIds":["b"],"agentsStates":{"b":{"status":"failed"}}`)
+	if got := subagentItems(t, o); len(got) != 0 {
+		t.Fatalf("old wait settled new run: %+v", got)
+	}
+}
+
+func TestCodexSubagentRootForeignCompletion(t *testing.T) {
+	c, o := subagentTurn(t)
+	send := func(m, i string) {
+		c.receiveLocked(m, []byte(`{"threadId":"thread-1","turnId":"turn-1","item":{"type":"collabAgentToolCall",`+i+`}}`))
+	}
+	send("item/completed", `"id":"launch","tool":"spawnAgent","receiverThreadIds":["b"],"agentsStates":{"b":{"status":"running"}}`)
+	send("item/started", `"id":"wait-old","tool":"wait","receiverThreadIds":["b"]`)
+	subagentItems(t, o)
+	send("item/completed", `"id":"wait-old","tool":"wait","senderThreadId":"foreign","agentsStates":{"b":{"status":"failed"}}`)
+	send("item/completed", `"id":"wait-old","tool":"wait","senderThreadId":"thread-1","agentsStates":{"b":{"status":"completed","message":"real result"}}`)
+	if got := subagentItems(t, o); len(got) != 1 || got[0].Result != "real result" {
+		t.Fatalf("real wait lost: %+v", got)
+	}
+}

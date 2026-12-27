@@ -59,6 +59,8 @@ type taskRecord struct {
 	retired map[string]bool
 	// tool identifies the dispatch tool.
 	tool string
+	// toolGeneration is the run that first bound this dispatch. Its result has no run ID.
+	toolGeneration uint64
 	// generation advances on a confirmed restart.
 	generation uint64
 	// phase guards live permissions and duplicate notifications.
@@ -137,7 +139,7 @@ func (s *session) sidechainOwnerLocked(agent string, parent *string) toolOwner {
 	}
 	owner.taskGeneration = task.generation
 	if task.tool == "" {
-		task.tool = owner.parent
+		task.bindDispatch(owner.parent)
 	}
 	s.identifyChildLocked(task, agent, "", "", "")
 	return owner
@@ -184,7 +186,7 @@ func (s *session) permissionToolLocked(inv *invocation, req protocol.CanUseToolC
 
 func (s *session) liveToolLocked(inv *invocation, tool *toolRecord) bool {
 	if inv == nil || tool == nil || inv != s.current || inv.terminal || inv.cancelRequested || tool.completed ||
-		!s.open || s.closing || tool.owner.scope.NativeInvocationID != inv.scope.NativeInvocationID {
+		!s.open || s.closing || tool.owner.scope.NativeInvocationID != inv.scope.NativeInvocationID || s.staleParentToolLocked(tool.owner) {
 		return false
 	}
 	if tool.owner.agent != "" {
@@ -224,8 +226,13 @@ func (s *session) observeBackgroundLocked(tasks []protocol.BackgroundTask) {
 	s.background = untracked
 	for id, task := range s.nativeTasks {
 		if task.listed && !present[id] {
-			task.phase = taskEnded
 			task.listed = false
+			if task.phase == taskRunning {
+				// Absence ends live ownership without proving an outcome.
+				// A later task_notification can still report the result.
+				task.phase = taskEnded
+				s.emitTaskLocked(task, "unknown", "", "")
+			}
 		}
 		if task.listed && task.phase == taskRunning && !task.ambient {
 			s.background++
@@ -260,9 +267,14 @@ func (t *taskRecord) advance(run string) bool {
 	return true
 }
 
+func (t *taskRecord) bindDispatch(id string) {
+	t.tool = id
+	t.toolGeneration = t.generation
+}
+
 func (s *session) linkTaskLocked(task *taskRecord, toolID, parentID string) {
 	if toolID != "" && task.tool == "" {
-		task.tool = toolID
+		task.bindDispatch(toolID)
 	}
 	if task.scope.NativeInvocationID != "" {
 		return
@@ -288,8 +300,29 @@ func (s *session) sendToolLocked(owner toolOwner, update acp.SessionUpdate, meta
 	s.enqueueScopedLocked(nil, owner.scope, acp.SessionNotification{SessionId: s.id, Update: update, Meta: meta})
 }
 
+func operationFile(locations []acp.ToolCallLocation) string {
+	if len(locations) != 1 {
+		return ""
+	}
+	return acpmeta.SubagentFile(locations[0].Path)
+}
+
+// A streamed tool start can have empty input. Publish newly observed file
+// metadata on the same operation without starting another ACP tool call.
+func (s *session) enrichChildToolLocked(record *toolRecord, input json.RawMessage) {
+	if record.completed || record.operation == nil || record.operation.File != "" {
+		return
+	}
+	if file := operationFile(toolLocations(input)); file != "" {
+		record.operation.File = file
+		if meta := s.childToolMetaLocked(record, nil); meta != nil {
+			s.sendToolLocked(record.owner, metaEvent(), meta)
+		}
+	}
+}
+
 func (s *session) startToolLocked(owner toolOwner, block protocol.ContentBlock) *toolRecord {
-	if owner.scope.NativeInvocationID == "" || block.ID == "" || len(block.ID) > 512 || block.Name == "" {
+	if owner.scope.NativeInvocationID == "" || block.ID == "" || len(block.ID) > 512 || block.Name == "" || s.staleParentToolLocked(owner) {
 		return nil
 	}
 	for existing := s.tools[block.ID]; existing != nil; existing = existing.other {
@@ -299,6 +332,7 @@ func (s *session) startToolLocked(owner toolOwner, block protocol.ContentBlock) 
 		if existing.owner.scope.NativeInvocationID == owner.scope.NativeInvocationID && existing.name == block.Name && (existing.owner.parent == "" || existing.owner.parent == owner.parent) {
 			existing.owner.parent = owner.parent
 			existing.captureLaunch(block)
+			s.enrichChildToolLocked(existing, block.Input)
 		}
 		return nil
 	}
@@ -312,10 +346,7 @@ func (s *session) startToolLocked(owner toolOwner, block protocol.ContentBlock) 
 	locations := toolLocations(block.Input)
 	kind := toolKind(block.Name)
 	if owner.agent != "" || owner.parent != "" {
-		record.operation = &acpmeta.SubagentOperation{ID: block.ID, Kind: string(kind), Status: "running"}
-		if len(locations) == 1 {
-			record.operation.File = acpmeta.SubagentFile(locations[0].Path)
-		}
+		record.operation = &acpmeta.SubagentOperation{ID: block.ID, Kind: string(kind), Status: "running", File: operationFile(locations)}
 	}
 	meta := map[string]any{"claude.tool": block.Name}
 	if owner.parent != "" {
@@ -351,7 +382,7 @@ func (s *session) toolResultsLocked(m *protocol.UserMessage) {
 			continue
 		}
 		record := s.findToolLocked(block.ToolUseID, "", m.ParentToolUseID)
-		if record == nil || record.completed || m.ParentToolUseID != nil && record.owner.parent != *m.ParentToolUseID {
+		if record == nil || record.completed || s.staleParentToolLocked(record.owner) || m.ParentToolUseID != nil && record.owner.parent != *m.ParentToolUseID {
 			continue
 		}
 		record.completed = true
@@ -389,7 +420,7 @@ func (s *session) toolProgressLocked(m *protocol.ToolProgressMessage) {
 			record = launch
 		}
 	}
-	if record == nil || record.completed || m.ParentToolUseID != nil && record.owner.parent != *m.ParentToolUseID ||
+	if record == nil || record.completed || s.staleParentToolLocked(record.owner) || m.ParentToolUseID != nil && record.owner.parent != *m.ParentToolUseID ||
 		m.TaskID != "" && record.owner.agent != "" && record.owner.agent != m.TaskID {
 		return
 	}
@@ -438,7 +469,7 @@ func (s *session) taskUpdateLocked(m *protocol.TaskMessage) {
 		}
 		// A new, verified dispatch replaces the reporting owner. A background
 		// restart with no new tool retains the original invocation.
-		task.tool = toolID
+		task.bindDispatch(toolID)
 		task.scope = launch.owner.scope
 		task.reportScope = agentclient.Scope{}
 		task.child = acpmeta.Subagent{}

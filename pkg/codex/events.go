@@ -306,7 +306,9 @@ func (c *Client) receiveItemLocked(t *turn, item protocol.ThreadItem, complete b
 			if prior := t.tools[item.ID]; prior == acp.ToolCallStatusCompleted || prior == acp.ToolCallStatusFailed {
 				return
 			}
-			t.mergeReceivers(&item, complete)
+			if !t.collabReceivers.merge(t.session, string(t.session.id), &item, complete) {
+				return
+			}
 			c.toolItemLocked(t, item, complete)
 		}
 		scope := agentclient.Scope{SessionID: t.session.id, HostInvocationID: t.input.HostInvocationID, NativeInvocationID: t.outcome.Turn.InvocationID}

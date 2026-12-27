@@ -112,7 +112,7 @@ type turn struct {
 	// tools maps native item IDs to their most recent observed tool status.
 	tools map[string]acp.ToolCallStatus
 	// collabReceivers binds sparse tool completions to the previously announced targets.
-	collabReceivers map[string][]string
+	collabReceivers collabTargets
 	// toolOutput holds the accumulated terminal text for snapshot consumers.
 	toolOutput map[string]string
 	// streamed retains bounded prefix evidence for incomplete native messages.

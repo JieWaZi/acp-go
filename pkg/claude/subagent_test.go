@@ -220,3 +220,128 @@ func TestClaudeSubagentSuccessfulResultAfterTaskEnd(t *testing.T) {
 		}
 	}
 }
+
+func TestClaudeSubagentRelaunchResultRequiresFreshDispatch(t *testing.T) {
+	for _, dispatch := range []string{"old", "new"} {
+		t.Run(dispatch, func(t *testing.T) {
+			s := claudeSubagentSession()
+			for _, id := range []string{"old", "new"} {
+				s.startToolLocked(toolOwner{scope: s.current.scope}, protocol.ContentBlock{ID: id, Name: "Agent"})
+			}
+			claudeSubagentFrames(t, s,
+				`{"type":"system","subtype":"task_started","task_id":"worker","run_id":"1","tool_use_id":"old","task_type":"local_agent"}`,
+				`{"type":"system","subtype":"task_notification","task_id":"worker","run_id":"1","status":"completed","summary":"first"}`,
+				`{"type":"system","subtype":"task_started","task_id":"worker","run_id":"2","tool_use_id":"`+dispatch+`","task_type":"local_agent"}`)
+			got := claudeSubagentFrames(t, s,
+				`{"type":"system","subtype":"task_notification","task_id":"worker","run_id":"1","status":"failed","summary":"private"}`,
+				`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"old"}]},"tool_use_result":{"agentId":"worker","status":"completed","content":[{"type":"text","text":"private"}]}}`)
+			if len(got) != 0 {
+				t.Fatalf("stale or ambiguous result settled a new run: %+v", got)
+			}
+			if dispatch == "new" {
+				got = claudeSubagentFrames(t, s,
+					`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"new"}]},"tool_use_result":{"agentId":"worker","status":"completed","content":[{"type":"text","text":"second"}]}}`)
+				if len(got) != 1 || got[0].ID != "worker" || got[0].RunID != "2" || got[0].ToolCallID != "new" || got[0].Status != "completed" || got[0].Result != "second" {
+					t.Fatalf("missing result for a fresh dispatch: %+v", got)
+				}
+			}
+		})
+	}
+}
+
+func TestClaudeSubagentPartialToolGainsFileWithoutRestart(t *testing.T) {
+	s := claudeSubagentSession()
+	s.startToolLocked(toolOwner{scope: s.current.scope}, protocol.ContentBlock{ID: "launch", Name: "Agent"})
+	claudeSubagentFrames(t, s, `{"type":"system","subtype":"task_started","task_id":"worker","tool_use_id":"launch","run_id":"r","task_type":"local_agent"}`)
+	first := len(s.deliveries)
+	const complete = `{"type":"assistant","parent_tool_use_id":"launch","agent_id":"worker","message":{"content":[{"type":"tool_use","id":"read","name":"Read","input":{"file_path":"/private/settings.go"}}]}}`
+	got := claudeSubagentFrames(t, s,
+		`{"type":"stream_event","parent_tool_use_id":"launch","agent_id":"worker","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"read","name":"Read","input":{}}}}`,
+		`{"type":"assistant","parent_tool_use_id":"launch","agent_id":"worker","message":{"content":[{"type":"tool_use","id":"read","name":"Read","input":{"file_path":"https://private/untrusted"}}]}}`,
+		complete, complete,
+		`{"type":"user","parent_tool_use_id":"launch","message":{"content":[{"type":"tool_result","tool_use_id":"read","content":"private"}]}}`)
+	if len(got) != 3 {
+		t.Fatalf("expected start, file detail and result: %+v", got)
+	}
+	for i, want := range []acpmeta.SubagentOperation{
+		{ID: "read", Kind: "read", Status: "running"},
+		{ID: "read", Kind: "read", Status: "running", File: "settings.go"},
+		{ID: "read", Kind: "read", Status: "completed", File: "settings.go"},
+	} {
+		child := got[i]
+		if child.ID != "worker" || child.RunID != "r" || !child.ChildTool || child.Activity != "read" || child.Operation == nil || *child.Operation != want {
+			t.Fatalf("snapshot %d: %+v operation %+v", i, child, child.Operation)
+		}
+	}
+	starts := 0
+	for _, d := range s.deliveries[first:] {
+		if d.notification.Update.ToolCall != nil {
+			starts++
+		}
+	}
+	if starts != 1 || s.current.outcome.ObservedOutput {
+		t.Fatalf("child tool restarted or appeared as main output: starts=%d", starts)
+	}
+}
+
+func TestClaudeSubagentBackgroundRemovalLeavesOutcomeUnconfirmed(t *testing.T) {
+	s := claudeSubagentSession()
+	for _, id := range []string{"launch", "other"} {
+		s.startToolLocked(toolOwner{scope: s.current.scope}, protocol.ContentBlock{ID: id, Name: "Agent"})
+	}
+	claudeSubagentFrames(t, s,
+		`{"type":"system","subtype":"task_started","task_id":"worker","tool_use_id":"launch","run_id":"r","task_type":"local_agent","is_backgrounded":true}`,
+		`{"type":"system","subtype":"task_started","task_id":"settled","tool_use_id":"other","run_id":"s","task_type":"local_agent","is_backgrounded":true}`,
+		`{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"worker","run_id":"r","task_type":"local_agent"},{"task_id":"settled","run_id":"s","task_type":"local_agent"}]}`,
+		`{"type":"system","subtype":"task_notification","task_id":"settled","run_id":"s","status":"failed","summary":"not found"}`)
+	s.current = nil
+	const empty = `{"type":"system","subtype":"background_tasks_changed","tasks":[]}`
+	got := claudeSubagentFrames(t, s, empty, empty)
+	if len(got) != 1 || got[0].ID != "worker" || got[0].RunID != "r" || got[0].Status != "unknown" || got[0].Result != "" || got[0].Failure != "" {
+		t.Fatalf("unexpected outcome after removal: %+v", got)
+	}
+	got = claudeSubagentFrames(t, s,
+		`{"type":"system","subtype":"task_progress","task_id":"worker","run_id":"r","last_tool_name":"Read"}`,
+		`{"type":"system","subtype":"task_notification","task_id":"worker","run_id":"r","status":"completed","summary":"verified"}`,
+		empty)
+	if len(got) != 1 || got[0].Status != "completed" || got[0].Result != "verified" || got[0].RunID != "r" {
+		t.Fatalf("late outcome did not settle the original run: %+v", got)
+	}
+}
+
+func TestClaudeSubagentParentOnlyToolCannotFollowRestart(t *testing.T) {
+	for _, dispatch := range []string{"old", "new"} {
+		t.Run(dispatch, func(t *testing.T) {
+			s := claudeSubagentSession()
+			for _, id := range []string{"old", "new"} {
+				s.startToolLocked(toolOwner{scope: s.current.scope}, protocol.ContentBlock{ID: id, Name: "Agent"})
+			}
+			got := claudeSubagentFrames(t, s,
+				`{"type":"system","subtype":"task_started","task_id":"worker","tool_use_id":"old","run_id":"r1","task_type":"local_agent"}`,
+				`{"type":"stream_event","parent_tool_use_id":"old","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"read","name":"Read","input":{}}}}`,
+				`{"type":"system","subtype":"task_notification","task_id":"worker","run_id":"r1","status":"completed"}`,
+				`{"type":"system","subtype":"task_started","task_id":"worker","tool_use_id":"`+dispatch+`","run_id":"r2","task_type":"local_agent"}`)
+			if len(got) != 4 || got[1].Operation == nil || got[1].RunID != "r1" || got[3].RunID != "r2" {
+				t.Fatalf("missing initial operation or restart: %+v", got)
+			}
+			if s.permissionToolLocked(s.current, protocol.CanUseToolControlRequest{ToolUseID: "read", ToolName: "Read"}) != nil {
+				t.Error("old parent-only tool could still request approval")
+			}
+			first := len(s.deliveries)
+			got = claudeSubagentFrames(t, s,
+				`{"type":"assistant","parent_tool_use_id":"old","message":{"content":[{"type":"tool_use","id":"read","name":"Read","input":{"file_path":"/tmp/stale.go"}}]}}`,
+				`{"type":"tool_progress","tool_use_id":"read","parent_tool_use_id":"old","tool_name":"Read"}`,
+				`{"type":"user","parent_tool_use_id":"old","message":{"content":[{"type":"tool_result","tool_use_id":"read","content":"private"}]}}`)
+			if len(s.deliveries) != first {
+				t.Fatalf("old tool surfaced on another run or the root: %+v", got)
+			}
+			if dispatch == "new" {
+				got = claudeSubagentFrames(t, s,
+					`{"type":"assistant","parent_tool_use_id":"new","message":{"content":[{"type":"tool_use","id":"read","name":"Read","input":{"file_path":"/tmp/current.go"}}]}}`)
+				if len(got) != 1 || got[0].RunID != "r2" || got[0].Operation == nil || got[0].Operation.File != "current.go" {
+					t.Fatalf("missing current parent-only tool: %+v", got)
+				}
+			}
+		})
+	}
+}
