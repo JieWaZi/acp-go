@@ -344,6 +344,19 @@ func (c *Client) runPrompt(t *turn, request acp.PromptRequest, options agentclie
 			t.session.instructionPrompts++
 		}
 	}
+	for _, child := range journal.Subagents {
+		// A journal label alone is insufficient. The original tool must have been
+		// observed on this exact invocation, even for a one-to-many dispatch.
+		if c.peer != nil || !validChildID(child.ID) || child.ID == string(t.session.id) || !validChildID(child.ToolCallID) ||
+			t.session.toolOwners[acp.ToolCallId(child.ToolCallID)] != t.scope.NativeInvocationID {
+			continue
+		}
+		note := acp.SessionNotification{SessionId: t.session.id, Meta: acpmeta.WithSubagent(nil, child)}
+		size, err := json.Marshal(note.Meta)
+		if err == nil {
+			c.enqueueLocked(t.delivery, t.scope, note, len(size))
+		}
+	}
 	c.sealDeliveryLocked(t.delivery)
 	outcome := t.outcome
 	close(t.settled)

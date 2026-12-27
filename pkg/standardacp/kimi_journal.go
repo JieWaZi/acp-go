@@ -202,16 +202,20 @@ type kimiWireEvent struct {
 	Turn *int64 `json:"turnId"`
 	// Reason is the native terminal state.
 	Reason string `json:"reason"`
-	// Error is present for native provider failures.
-	Error struct {
-		// Code is the stable native error identifier.
-		Code string `json:"code"`
-		// Details carries structured status evidence.
-		Details struct {
-			// StatusCode is the optional provider HTTP status.
-			StatusCode int `json:"statusCode"`
-		} `json:"details"`
-	} `json:"error"`
+	// Error is an object for provider failures, but a string for child failures.
+	Error json.RawMessage `json:"error"`
+	// SubagentID identifies only a mirrored child instance.
+	SubagentID string `json:"subagentId"`
+	// SubagentName is the child profile's name.
+	SubagentName string `json:"subagentName"`
+	// ParentTool is the raw tool ID before ACP prefixes the turn number.
+	ParentTool string `json:"parentToolCallId"`
+	// ParentAgent identifies the owner of the spawning call.
+	ParentAgent string `json:"parentAgentId"`
+	// CallerAgent disambiguates delegated launches by another child.
+	CallerAgent string `json:"callerAgentId"`
+	// ResultSummary is available only from subagent.completed.
+	ResultSummary string `json:"resultSummary"`
 	// Scope identifies usage for the current prompt.
 	Scope string `json:"usageScope"`
 	// Model is the model that actually performed the recorded request.
@@ -236,6 +240,7 @@ func scanKimiJournal(ctx context.Context, root *os.Root, relative string, baseli
 	scanner.Buffer(make([]byte, 4096), 8<<20)
 	var turn *int64
 	var calls int
+	var children []acpmeta.Subagent
 	source := "kimi.wire.usage"
 	if python {
 		source = "kimi.python.wire.status"
@@ -256,6 +261,8 @@ func scanKimiJournal(ctx context.Context, root *os.Root, relative string, baseli
 				evidence.NativeTurnID = strconv.FormatInt(*turn, 10)
 			}
 		case turn == nil || event.Turn != nil && *event.Turn != *turn:
+		case !python && strings.HasPrefix(event.Type, "subagent."):
+			children = foldKimiChild(children, event, evidence.NativeTurnID)
 		case event.Type == "usage.record" && event.Agent == "main" && event.Scope == "turn" && event.Usage != nil:
 			if evidence.Usage == nil {
 				evidence.Usage = &acpmeta.TurnUsage{Source: source, Coverage: "observed_requests", Model: event.Model}
@@ -265,8 +272,19 @@ func scanKimiJournal(ctx context.Context, root *os.Root, relative string, baseli
 			addKimiUsage(evidence.Usage, *event.Usage, calls == 0)
 			calls++
 		case event.Type == "turn.ended" && event.Agent == "main" && event.Turn != nil:
+			evidence.Subagents = children
 			if event.Reason == "failed" {
-				evidence.Failure = kimiWireFailure(event.Error.Code, event.Error.Details.StatusCode)
+				var failure struct {
+					// Code is the stable native error identifier.
+					Code string `json:"code"`
+					// Details carries structured provider status evidence.
+					Details struct {
+						// StatusCode is the optional provider HTTP status.
+						StatusCode int `json:"statusCode"`
+					} `json:"details"`
+				}
+				_ = json.Unmarshal(event.Error, &failure)
+				evidence.Failure = kimiWireFailure(failure.Code, failure.Details.StatusCode)
 			}
 			return evidence, true, true
 		}
@@ -390,4 +408,36 @@ func environmentValue(environment []string, key string) string {
 		}
 	}
 	return ""
+}
+
+// Only mirrored starts in the same main-agent append range can establish
+// ownership. Older journals simply omit these records.
+func foldKimiChild(children []acpmeta.Subagent, event kimiWireEvent, turn string) []acpmeta.Subagent {
+	if event.SubagentID == "" || len(event.SubagentID) > 512 || turn == "" {
+		return children
+	}
+	for i := range children {
+		ch := &children[i]
+		if ch.ID != event.SubagentID {
+			continue
+		}
+		if ch.Status == "starting" || ch.Status == "running" {
+			switch event.Type {
+			case "subagent.started":
+				ch.Status = "running"
+			case "subagent.completed":
+				ch.Status, ch.Result = "completed", event.ResultSummary
+			case "subagent.failed":
+				ch.Status = "failed"
+			case "subagent.cancelled":
+				ch.Status = "cancelled"
+			}
+		}
+		return children
+	}
+	if event.Type != "subagent.spawned" || len(children) >= 128 || event.ParentTool == "" || len(event.ParentTool) > 512 ||
+		event.ParentAgent != "" && event.ParentAgent != "main" || event.CallerAgent != "" && event.CallerAgent != "main" {
+		return children
+	}
+	return append(children, acpmeta.Subagent{ID: event.SubagentID, Name: event.SubagentName, ToolCallID: turn + ":" + event.ParentTool, Model: event.Model, Status: "starting"})
 }

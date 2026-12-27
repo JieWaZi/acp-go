@@ -137,11 +137,15 @@ type nativeEvent struct {
 	Result struct {
 		// Content contains the native output blocks.
 		Content json.RawMessage
+		// Details is extension-specific structured output, separate from tool content.
+		Details json.RawMessage
 	} `json:"result"`
 	// PartialResult holds an in-progress tool snapshot.
 	PartialResult struct {
 		// Content contains the native output blocks.
 		Content json.RawMessage
+		// Details contains a snapshot for extensions with progress reporting.
+		Details json.RawMessage
 	} `json:"partialResult"`
 	// IsError marks the native tool result as failed.
 	IsError bool `json:"isError"`
@@ -183,7 +187,9 @@ type turnEvents struct {
 	// attributionUnknown omits model decomposition when identities are incomplete.
 	attributionUnknown bool
 	// tools tracks native tool calls that are still in progress.
-	tools map[acp.ToolCallId]bool
+	tools map[acp.ToolCallId]string
+	// children suppresses repeated extension snapshots while a call is open.
+	children map[acp.ToolCallId][]acpmeta.Subagent
 
 	// delivery queues bounded, ordered host observations.
 	delivery chan observed
@@ -207,7 +213,7 @@ type observed struct {
 func newTurnEvents(s *session, t *invocation, o *agentclient.NativeOutcome, inputID string) *turnEvents {
 	e := &turnEvents{
 		session: s, invocation: t, outcome: o, inputID: inputID,
-		modelCounters: make(map[string]tokenTotals), tools: make(map[acp.ToolCallId]bool),
+		modelCounters: make(map[string]tokenTotals), tools: make(map[acp.ToolCallId]string), children: make(map[acp.ToolCallId][]acpmeta.Subagent),
 	}
 	if s.client.host.Observe != nil {
 		e.delivery = make(chan observed, 64)
@@ -230,13 +236,17 @@ func newTurnEvents(s *session, t *invocation, o *agentclient.NativeOutcome, inpu
 }
 
 func (e *turnEvents) observe(update acp.SessionUpdate, bytes int) {
+	e.enqueue(acp.SessionNotification{SessionId: e.session.id, Update: update}, bytes)
+}
+
+func (e *turnEvents) enqueue(notification acp.SessionNotification, bytes int) {
 	if e.delivery == nil || e.deliveryFailure != nil {
 		return
 	}
 	size := int64(bytes)
 	if e.deliveryBytes.Add(size) <= maxRecord {
 		select {
-		case e.delivery <- observed{notification: acp.SessionNotification{SessionId: e.session.id, Update: update}, bytes: size}:
+		case e.delivery <- observed{notification: notification, bytes: size}:
 			return
 		default:
 		}
@@ -316,20 +326,25 @@ func (e *turnEvents) output(event nativeEvent, size int) {
 		}
 		e.messageID = ""
 	case "tool_execution_start":
-		if event.ToolID == "" || e.tools[event.ToolID] {
+		if _, known := e.tools[event.ToolID]; event.ToolID == "" || known {
 			return
 		}
-		e.tools[event.ToolID] = true
+		e.tools[event.ToolID] = event.ToolName
 		e.outcome.ObservedOutput = true
 		e.observe(acp.StartToolCall(event.ToolID, event.ToolName, acp.WithStartStatus(acp.ToolCallStatusInProgress), acp.WithStartRawInput(event.Args)), size)
 	case "tool_execution_update", "tool_execution_end":
-		if !e.tools[event.ToolID] {
+		name, known := e.tools[event.ToolID]
+		if !known {
 			return
+		}
+		if name == "subagent" && (event.ToolName == "" || event.ToolName == name) {
+			e.subagentSnapshot(event)
 		}
 		status := acp.ToolCallStatusInProgress
 		content := event.PartialResult.Content
 		if event.Type == "tool_execution_end" {
 			delete(e.tools, event.ToolID)
+			delete(e.children, event.ToolID)
 			status = acp.ToolCallStatusCompleted
 			content = event.Result.Content
 			if event.IsError {

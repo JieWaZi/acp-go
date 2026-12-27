@@ -319,6 +319,9 @@ func resultReason(m *protocol.ResultMessage, inv *invocation) (*acp.StopReason, 
 func (s *session) assistantLocked(m *protocol.AssistantMessage) {
 	if m.ParentToolUseID != nil || m.AgentID != "" {
 		if owner := s.sidechainOwnerLocked(m.AgentID, m.ParentToolUseID); owner.scope.NativeInvocationID != "" {
+			if task := s.nativeTasks[owner.agent]; task != nil && task.visibleChild() && m.Message.Model != "" && m.Message.Model != "<synthetic>" && len(m.Message.Model) <= 512 {
+				task.child.Model = m.Message.Model
+			}
 			for _, block := range m.Message.Content {
 				if block.Type == "tool_use" || block.Type == "server_tool_use" {
 					s.startToolLocked(owner, block)

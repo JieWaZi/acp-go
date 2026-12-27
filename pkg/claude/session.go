@@ -56,14 +56,16 @@ type session struct {
 	// current is the only observed main-thread native execution.
 	current *invocation
 	// epoch increases when the reader observes a new native execution boundary.
-	epoch             uint64
-	nativeQueued      int
-	background        int
-	lastResultIndex   int64
-	lastResultSeen    bool
-	terminalIDs       map[string]struct{}
-	withdrawnInputs   map[string]struct{}
-	tools             map[string]*toolRecord
+	epoch           uint64
+	nativeQueued    int
+	background      int
+	lastResultIndex int64
+	lastResultSeen  bool
+	terminalIDs     map[string]struct{}
+	withdrawnInputs map[string]struct{}
+	tools           map[string]*toolRecord
+	// toolCount includes duplicate raw IDs belonging to different child scopes.
+	toolCount         int
 	nativeTasks       map[string]*taskRecord
 	taskOwnershipFull bool
 	workspaceWrites   map[string]*workspaceWrite

@@ -91,6 +91,10 @@ type session struct {
 	inputs map[string]struct{}
 	// mcpServers stores the requested names and whether startup failure was published.
 	mcpServers map[string]bool
+	// subagents retains only announced descendants of this physical root.
+	subagents map[string]*subagentThread
+	// lateChildren serializes background observations after their root observer drains.
+	lateChildren []childDelivery
 	// usageCheckpoint keeps the cumulative floor and whether it needs corroboration.
 	usageCheckpoint *tokenCheckpoint
 }

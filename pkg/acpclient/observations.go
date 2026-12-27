@@ -1,6 +1,7 @@
 package acpclient
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -99,24 +100,44 @@ func (c *Client) receive(frame acp.ReceiveNotification) {
 	var raw struct {
 		// ID identifies the exact native session.
 		ID acp.SessionId `json:"sessionId"`
+		// Meta captures replay markers before the SDK discards unknown variants.
+		Meta map[string]any `json:"_meta"`
 		// Update retains fields whose absence matters to the normalized result.
 		Update json.RawMessage `json:"update"`
 	}
 	if json.Unmarshal(frame.Params, &raw) != nil || raw.ID == "" {
 		return
 	}
-	var discriminator struct {
-		// Kind routes the bounded technical fold for recognized updates.
-		Kind string `json:"sessionUpdate"`
-		// ConfigOptions is the raw directory.
-		ConfigOptions json.RawMessage `json:"configOptions"`
-		// Status reports completion of an optional native compaction notification.
-		Status string `json:"status"`
-	}
+	discriminator := SubagentFrame{Method: frame.Method, SessionID: raw.ID, Raw: raw.Update}
 	if json.Unmarshal(raw.Update, &discriminator) != nil {
 		return
 	}
-	if discriminator.Kind == "compaction_update" && discriminator.Status == "completed" {
+	c.mu.Lock()
+	if (raw.Meta["isReplay"] == true || discriminator.Meta["isReplay"] == true) && (c.opening == nil || !c.opening.replay) {
+		c.mu.Unlock()
+		return
+	}
+	discriminator.Version = c.verifiedNativeVersion()
+	var event SubagentEvent
+	var handled bool
+	if read := c.opts.Protocol.ReadSubagent; read != nil && c.peer == nil {
+		event, handled = read(discriminator)
+	}
+	consumed := c.routeChildLocked(discriminator, event, handled, len(frame.Params))
+	c.mu.Unlock()
+	if consumed {
+		return
+	}
+	// The pinned SDK falls back to structurally similar variants for unknown updates.
+	switch discriminator.Kind {
+	case "user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan", "plan_update", "plan_removed", "available_commands_update", "current_mode_update", "config_option_update", "session_info_update", "usage_update", "compaction_update":
+	default:
+		return
+	}
+	if discriminator.Kind == "compaction_update" {
+		if discriminator.Status != "completed" {
+			return
+		}
 		c.mu.Lock()
 		if s := c.sessions[raw.ID]; s != nil && !c.closed {
 			s.instructionEpoch++
@@ -126,8 +147,21 @@ func (c *Client) receive(frame acp.ReceiveNotification) {
 		return
 	}
 	update := receivedUpdate{sequence: frame.Sequence, size: len(frame.Params), id: raw.ID}
-	if json.Unmarshal(frame.Params, &update.note) != nil {
+	var refs []acp.SessionId
+	if (discriminator.Kind == "tool_call" || discriminator.Kind == "tool_call_update") && bytes.Contains(raw.Update, []byte("sessionId")) {
+		raw.Update, refs = stripSessionReferences(raw.Update)
+	}
+	if json.Unmarshal(raw.Update, &update.note.Update) != nil {
 		return
+	}
+	// A native peer cannot assert an adapter-owned normalized projection.
+	delete(raw.Meta, "acp-go/subagent")
+	update.note.SessionId, update.note.Meta = raw.ID, raw.Meta
+	if call := update.note.Update.ToolCall; call != nil {
+		delete(call.Meta, "acp-go/subagent")
+	}
+	if call := update.note.Update.ToolCallUpdate; call != nil {
+		delete(call.Meta, "acp-go/subagent")
 	}
 	switch discriminator.Kind {
 	case "config_option_update":
@@ -174,7 +208,13 @@ func (c *Client) receive(frame acp.ReceiveNotification) {
 	if t == nil || t.session != s || !t.writing || t.terminal {
 		return
 	}
+	if event.Dispatch || discriminator.Kind == "tool_call_update" {
+		c.attachDelegationLocked(t, discriminator, event, &update.note)
+	}
 	c.foldTurnUpdateLocked(t, update)
+	if len(refs) > 0 && t.session.toolOwners[acp.ToolCallId(discriminator.ToolID)] == t.scope.NativeInvocationID {
+		c.linkSessionRefsLocked(t, refs, discriminator.ToolID, update.size)
+	}
 }
 
 func (c *Client) applySessionUpdateLocked(s *session, update *receivedUpdate) bool {
@@ -371,7 +411,7 @@ func (c *Client) deliver() {
 			} else if ctx.Err() == nil {
 				// Callers own their projection and may change it. No mutable
 				// config value is shared with the native session directory.
-				note, cloneErr := clone(o.update)
+				note, cloneErr := cloneObservation(o.update)
 				if cloneErr != nil {
 					err = errors.New("invalid ACP agent observation")
 				} else {
@@ -412,4 +452,15 @@ func (c *Client) waitDelivery(batch *delivery) error {
 	}
 	c.mu.Unlock()
 	return err
+}
+
+// The pinned SDK cannot JSON-encode an empty union. Child snapshots contain
+// only immutable values and a fresh metadata map, with no SDK variant to clone.
+func cloneObservation(note acp.SessionNotification) (acp.SessionNotification, error) {
+	if note.Update == (acp.SessionUpdate{}) {
+		if agent, ok := acpmeta.ReadSubagent(note.Meta); ok {
+			return acp.SessionNotification{SessionId: note.SessionId, Meta: acpmeta.WithSubagent(nil, agent)}, nil
+		}
+	}
+	return clone(note)
 }

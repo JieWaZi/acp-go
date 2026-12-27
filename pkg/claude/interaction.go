@@ -54,6 +54,7 @@ func (s *session) interactionLocked(m *protocol.ControlRequestMessage) {
 		tool = s.permissionToolLocked(inv, request)
 	}
 	scope := agentScope(inv)
+	childMeta := s.childToolMetaLocked(tool, nil)
 	write := s.workspaceWrites[request.ToolUseID]
 	s.taskLocked(func() {
 		defer cancel()
@@ -74,7 +75,7 @@ func (s *session) interactionLocked(m *protocol.ControlRequestMessage) {
 				result = denied
 				break
 			}
-			decision, err := s.permission(ctx, scope, request, write)
+			decision, err := s.permission(ctx, scope, request, write, childMeta)
 			if err != nil {
 				s.mu.Lock()
 				if !inv.terminal && inv.deliveryErr == nil {
@@ -150,7 +151,7 @@ func denyTool(id, reason string) protocol.PermissionResult {
 	return protocol.PermissionResult{Behavior: "deny", Message: reason, ToolUseID: id}
 }
 
-func (s *session) permission(ctx context.Context, scope agentclient.Scope, req protocol.CanUseToolControlRequest, write *workspaceWrite) (protocol.PermissionResult, error) {
+func (s *session) permission(ctx context.Context, scope agentclient.Scope, req protocol.CanUseToolControlRequest, write *workspaceWrite, childMeta map[string]any) (protocol.PermissionResult, error) {
 	denied := denyTool(req.ToolUseID, "The Claude tool request was not approved.")
 	if ctx.Err() != nil {
 		return denied, nil
@@ -170,7 +171,7 @@ func (s *session) permission(ctx context.Context, scope agentclient.Scope, req p
 		}
 	}
 	if req.ToolName == "AskUserQuestion" {
-		payload, err := s.askQuestion(ctx, scope, req)
+		payload, err := s.askQuestion(ctx, scope, req, childMeta)
 		if err != nil || payload == nil {
 			return denied, err
 		}
@@ -190,10 +191,14 @@ func (s *session) permission(ctx context.Context, scope agentclient.Scope, req p
 	}
 	title := firstString(req.Title, req.DisplayName, req.ToolName)
 	kind := toolKind(req.ToolName)
+	if childMeta == nil {
+		childMeta = make(map[string]any)
+	}
+	childMeta[PermissionToolNameMetaKey] = req.ToolName
 	response, err := s.client.host.RequestPermission(ctx, scope, acp.RequestPermissionRequest{
 		SessionId: s.id, Options: options, ToolCall: acp.ToolCallUpdate{
 			ToolCallId: acp.ToolCallId(req.ToolUseID), Title: &title, Kind: &kind, Status: acp.Ptr(acp.ToolCallStatusPending),
-			Meta:     map[string]any{PermissionToolNameMetaKey: req.ToolName},
+			Meta:     childMeta,
 			RawInput: jsonValue(req.Input), Locations: toolLocations(req.Input),
 		},
 	})
@@ -224,7 +229,7 @@ type askQuestion struct {
 	} `json:"options"`
 }
 
-func (s *session) askQuestion(ctx context.Context, scope agentclient.Scope, req protocol.CanUseToolControlRequest) (json.RawMessage, error) {
+func (s *session) askQuestion(ctx context.Context, scope agentclient.Scope, req protocol.CanUseToolControlRequest, childMeta map[string]any) (json.RawMessage, error) {
 	if !s.client.forms || s.client.host.CreateElicitation == nil {
 		return nil, nil
 	}
@@ -269,7 +274,11 @@ func (s *session) askQuestion(ctx context.Context, scope agentclient.Scope, req 
 	if len(input.Questions) == 1 {
 		form.Form.Message = input.Questions[0].Question
 	}
-	form.Form.Meta = map[string]any{"claudeCode": map[string]any{"sessionId": s.id, "toolCallId": req.ToolUseID}}
+	if childMeta == nil {
+		childMeta = make(map[string]any)
+	}
+	childMeta["claudeCode"] = map[string]any{"sessionId": s.id, "toolCallId": req.ToolUseID}
+	form.Form.Meta = childMeta
 	response, err := s.client.host.CreateElicitation(ctx, scope, form)
 	if err != nil || response.Cancel != nil || response.Accept == nil && response.Decline == nil {
 		return nil, err

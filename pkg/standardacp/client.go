@@ -87,6 +87,7 @@ func NewClient(ctx context.Context, options Options, host agentclient.HostCallba
 	args := []string{"acp"}
 	switch options.Provider {
 	case Kimi:
+		protocol.ReadSubagent = kimiChild
 		protocol.OpeningMode = acp.SessionModeId(policy)
 		if policy == "full-access" {
 			protocol.OpeningMode = "yolo"
@@ -135,6 +136,7 @@ func NewClient(ctx context.Context, options Options, host agentclient.HostCallba
 			args = append(args, "--approval-mode", "default")
 		}
 	case Grok:
+		protocol.ReadSubagent = grokChild
 		protocol.ReadNativeVersion = func(response acp.InitializeResponse) string {
 			version, _ := response.Meta["agentVersion"].(string)
 			return version
@@ -170,6 +172,8 @@ func NewClient(ctx context.Context, options Options, host agentclient.HostCallba
 			environment = append(environment, `OPENCODE_PERMISSION={"*":"allow"}`)
 		}
 		// The advertised ACP method is a terminal redirect or a no-op.
+		protocol.ReadSubagent = openCodeChild
+		protocol.SubagentCapability = "opencode/child-session-updates"
 		protocol.Authentication.Disabled = true
 		protocol.SessionMissing = openCodeSessionMissing
 		protocol.FailureKind = openCodeFailureKind

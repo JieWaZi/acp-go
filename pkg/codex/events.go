@@ -37,6 +37,17 @@ type turnEvent struct {
 
 func (c *Client) receiveLocked(method string, raw json.RawMessage) {
 	switch method {
+	case "thread/status/changed":
+		var changed struct {
+			// ThreadID names the independently announced child thread.
+			ThreadID string `json:"threadId"`
+			// Status reports waiting flags independently of an item update.
+			Status protocol.ThreadStatus `json:"status"`
+		}
+		if json.Unmarshal(raw, &changed) == nil {
+			c.childStatusLocked(changed.ThreadID, changed.Status)
+		}
+		return
 	case "thread/settings/updated":
 		var event protocol.ThreadSettingsUpdatedNotification
 		if json.Unmarshal(raw, &event) == nil {
@@ -83,6 +94,7 @@ func (c *Client) receiveLocked(method string, raw json.RawMessage) {
 	}
 	s := c.sessions[event.ThreadID]
 	if s == nil {
+		c.receiveSubagentLocked(method, event)
 		return
 	}
 	t := s.active
@@ -289,7 +301,17 @@ func (c *Client) receiveItemLocked(t *turn, item protocol.ThreadItem, complete b
 			}
 		}
 		c.queueLocked(t, agentMessage(item.ID, text, phase, true, replacement), nil)
-	case "commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "webSearch", "imageGeneration", "collabAgentToolCall":
+	case protocol.CollabAgentToolCall, protocol.SubAgentActivity:
+		if item.Type == protocol.CollabAgentToolCall {
+			if prior := t.tools[item.ID]; prior == acp.ToolCallStatusCompleted || prior == acp.ToolCallStatusFailed {
+				return
+			}
+			t.mergeReceivers(&item, complete)
+			c.toolItemLocked(t, item, complete)
+		}
+		scope := agentclient.Scope{SessionID: t.session.id, HostInvocationID: t.input.HostInvocationID, NativeInvocationID: t.outcome.Turn.InvocationID}
+		c.observeSubagentsLocked(t.session, scope, t.observerDone, "", item, complete)
+	case "commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "webSearch", "imageGeneration":
 		c.toolItemLocked(t, item, complete)
 	}
 }

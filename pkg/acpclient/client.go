@@ -186,6 +186,11 @@ func (c *Client) Initialize(ctx context.Context, request acp.InitializeRequest) 
 	if prepare := c.opts.Protocol.PrepareInitialize; prepare != nil {
 		prepare(&request)
 	}
+	observeChildren := c.peer == nil && c.host.Observe != nil && request.ProtocolVersion == 1
+	if key := c.opts.Protocol.SubagentCapability; observeChildren && key != "" {
+		request.ClientCapabilities.Meta = copyMeta(request.ClientCapabilities.Meta)
+		request.ClientCapabilities.Meta[key] = true
+	}
 	c.clientCaps, _ = clone(request.ClientCapabilities)
 	c.mu.Unlock()
 	defer c.end()
@@ -216,7 +221,11 @@ func (c *Client) Initialize(ctx context.Context, request acp.InitializeRequest) 
 	} else {
 		conn.SetLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))
 	}
-	receipt := send[acp.InitializeResponse](conn, ctx, acp.AgentMethodInitialize, request)
+	var initParams any = request
+	if observeChildren {
+		initParams = childInitialize(request)
+	}
+	receipt := send[acp.InitializeResponse](conn, ctx, acp.AgentMethodInitialize, initParams)
 	if err := receiptFailure(receipt, "initialize"); err != nil {
 		return acp.InitializeResponse{}, err
 	}

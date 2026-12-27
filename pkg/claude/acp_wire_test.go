@@ -382,7 +382,8 @@ func TestKnownForegroundSubagentPermissionUsesLaunchingOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 	call := receive(t, ctx, calls)
-	if call.ToolCall.ToolCallId != "known-child-tool" {
+	child, ok := acpmeta.ReadSubagent(call.ToolCall.Meta)
+	if call.ToolCall.ToolCallId != "known-child-tool" || !ok || !child.ChildTool || child.ID != "old-background-agent-A" || child.ToolCallID != "spawn-tool" || child.RunID != "run-1" {
 		t.Fatalf("tool = %+v", call.ToolCall)
 	}
 	answer := string(marker(t, ctx, filepath.Join(dir, "interaction-foreground-agent-tool")))

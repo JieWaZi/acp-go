@@ -255,6 +255,14 @@ type SystemMessage struct {
 
 // TaskMessage 合并 Task/Todo plan 所需的四类 system task 消息字段。
 type TaskMessage struct {
+	// TaskType distinguishes local agents from shell jobs and monitors.
+	TaskType string `json:"task_type,omitempty"`
+	// SubagentType is the role selected by the launch tool.
+	SubagentType string `json:"subagent_type,omitempty"`
+	// LastToolName is the last operation reported by a task progress event.
+	LastToolName string `json:"last_tool_name,omitempty"`
+	// Backgrounded means the launcher can return before the task ends.
+	Backgrounded bool `json:"is_backgrounded,omitempty"`
 	// RunID distinguishes resumed runs of the same task.
 	RunID string `json:"run_id,omitempty"`
 	// ParentTaskID identifies a tracked subagent that launched this task.
@@ -1019,6 +1027,10 @@ type MessageOrigin struct {
 
 // BackgroundTask is one physical entry in the complete native task snapshot.
 type BackgroundTask struct {
+	// TaskType distinguishes agent runs from other background processes.
+	TaskType string `json:"task_type,omitempty"`
+	// SkipTranscript excludes hidden tasks from visible observations.
+	SkipTranscript bool `json:"skip_transcript,omitempty"`
 	// RunID distinguishes resumed runs of the same task.
 	RunID string `json:"run_id,omitempty"`
 	// ParentTaskID identifies a tracked subagent that launched this task.

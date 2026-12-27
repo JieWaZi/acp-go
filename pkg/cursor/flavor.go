@@ -16,7 +16,9 @@ const observedVersion = "2026.10.22-27dcf5f"
 
 func cursorProtocol(c *Client) acpclient.Protocol {
 	protocol := acpclient.Protocol{
-		ModelScope: acpclient.ModelPerProcess,
+		ReadSubagent:       cursorChild,
+		SubagentCapability: "subagents",
+		ModelScope:         acpclient.ModelPerProcess,
 		// Cursor 2026.10.22 ACP completion responses omit usage; attribution of other counters is unverified.
 		PromptUsage:     acpclient.UsageUnattributed,
 		ExecutionOption: func(category acp.SessionConfigOptionCategory) bool { return category == "model_config" },

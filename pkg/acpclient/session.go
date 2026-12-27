@@ -27,6 +27,10 @@ type session struct {
 	config configuration
 	// usage keeps cumulative evidence for the native session counter.
 	usage usageCounter
+	// children stores bounded native work for this specific root generation.
+	children map[string]*childSession
+	// childIDs resolves only announced separate ACP sessions.
+	childIDs map[acp.SessionId]*childSession
 	// toolOwners fences known stale callback/tool identities across turns.
 	toolOwners map[acp.ToolCallId]string
 	// usedInputIDs prevents reuse of a caller-supplied ID within this binding.
@@ -172,11 +176,18 @@ func (c *Client) loadSession(ctx context.Context, request acp.LoadSessionRequest
 
 func (c *Client) validRestoreID(id acp.SessionId) bool {
 	check := c.opts.Protocol.ValidateRestoreID
-	return id != "" && (check == nil || check(id))
+	return id != "" && !c.childSessionID(id) && (check == nil || check(id))
+}
+
+func (c *Client) childSessionID(id acp.SessionId) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, child := c.childOwnerLocked(id)
+	return child != nil
 }
 
 func (c *Client) UnstableForkSession(ctx context.Context, request acp.UnstableForkSessionRequest) (acp.UnstableForkSessionResponse, error) {
-	if request.SessionId == "" {
+	if request.SessionId == "" || c.childSessionID(request.SessionId) {
 		return acp.UnstableForkSessionResponse{}, invalid("ACP agent fork requires an exact source ID")
 	}
 	if acpmeta.ReconcileOnly(request) {
@@ -393,7 +404,8 @@ func (c *Client) bindOpening(p *opening, r acp.RequestReceipt[setupResult]) {
 		}
 		id = p.session.id
 	}
-	if id == "" || id == p.source || c.sessions[id] != p.previous {
+	_, child := c.childOwnerLocked(id)
+	if id == "" || id == p.source || child != nil || c.sessions[id] != p.previous {
 		p.err = errors.New("ACP agent did not return an independent native session")
 		return
 	}
@@ -477,7 +489,7 @@ func (c *Client) CloseSession(ctx context.Context, request acp.CloseSessionReque
 	if c.initialized.AgentCapabilities.SessionCapabilities.Close == nil {
 		return acp.CloseSessionResponse{}, acp.NewMethodNotFound(acp.AgentMethodSessionClose)
 	}
-	if request.SessionId == "" {
+	if request.SessionId == "" || c.childSessionID(request.SessionId) {
 		return acp.CloseSessionResponse{}, invalid("ACP agent close requires an exact session ID")
 	}
 	op, cancel := c.operationContext(ctx, requestTimeout)

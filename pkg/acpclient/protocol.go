@@ -12,6 +12,10 @@ import (
 
 // Protocol describes observed deviations at specific ACP boundaries.
 type Protocol struct {
+	// ReadSubagent decodes only the selected provider’s documented observations.
+	ReadSubagent func(SubagentFrame) (SubagentEvent, bool)
+	// SubagentCapability is an optional observation-only vendor metadata key.
+	SubagentCapability string
 	// PrepareInitialize advertises a provider's documented client capability.
 	PrepareInitialize func(*acp.InitializeRequest)
 	// ValidateInitialize verifies the selected native protocol before publication.
@@ -121,6 +125,8 @@ type PromptJournalReceipt struct {
 
 // PromptJournalEvidence supplements a matched invocation using native persisted facts.
 type PromptJournalEvidence struct {
+	// Subagents are final snapshots from this prompt's verified journal append range.
+	Subagents []acpmeta.Subagent
 	// NativeTurnID identifies a started native turn when the journal proves it.
 	NativeTurnID string
 	// UnverifiedTerminal marks a native response contradicted by missing journal evidence.

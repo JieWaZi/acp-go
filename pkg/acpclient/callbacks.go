@@ -2,6 +2,8 @@ package acpclient
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -96,14 +98,26 @@ func (c *Client) prepareNativeRequest(_ context.Context, frame acp.ReceiveReques
 		if !valid {
 			return rejectedCallback(acp.NewInvalidParams(nil)), true
 		}
-		if method == acp.ClientMethodSessionRequestPermission {
-			var request acp.RequestPermissionRequest
-			if json.Unmarshal(frame.Params, &request) != nil {
-				return rejectedCallback(acp.NewInvalidParams(nil)), true
+	}
+	var projection *SubagentEvent
+	if method == acp.ClientMethodSessionRequestPermission {
+		var request acp.RequestPermissionRequest
+		if json.Unmarshal(frame.Params, &request) != nil || identity.ToolID != "" && identity.ToolID != request.ToolCall.ToolCallId ||
+			!matchingCallbackField(request.ToolCall.Meta, "sessionId", string(identity.SessionID)) ||
+			!matchingCallbackField(request.ToolCall.Meta, "toolCallId", string(request.ToolCall.ToolCallId)) {
+			return rejectedCallback(acp.NewInvalidParams(nil)), true
+		}
+		identity.ToolID = request.ToolCall.ToolCallId
+		// Some providers project a child operation onto its root session. The same
+		// origin marker must be honored even when the operation asks for permission.
+		if read := c.opts.Protocol.ReadSubagent; read != nil {
+			marker, handled := read(SubagentFrame{Method: acp.ClientMethodSessionUpdate, SessionID: identity.SessionID, Meta: request.ToolCall.Meta})
+			if handled {
+				projection = &marker
 			}
-			identity.ToolID = request.ToolCall.ToolCallId
 		}
 	}
+
 	interaction := private != nil || method == acp.ClientMethodSessionRequestPermission || method == acp.ClientMethodElicitationCreate
 	inactive := func() (any, *acp.RequestError) {
 		if private == nil {
@@ -116,7 +130,19 @@ func (c *Client) prepareNativeRequest(_ context.Context, frame acp.ReceiveReques
 		return value, nil
 	}
 	c.mu.Lock()
-	t := c.resolveCallbackLocked(identity)
+	var t *turn
+	if projection == nil {
+		t = c.resolveCallbackLocked(identity)
+	}
+	var child *childSession
+	var generation int
+	if t == nil && private == nil && c.peer == nil && (method == acp.ClientMethodSessionRequestPermission || method == acp.ClientMethodElicitationCreate) {
+		child = c.approvalChildLocked(identity, projection)
+		if child != nil {
+			generation = child.runs
+			t = c.turn
+		}
+	}
 	peer, caps := c.peer, c.clientCaps
 	wireSession := peer != nil && !interaction && c.wireSessionLocked(identity.SessionID)
 	admitted := !c.closed && (t != nil || wireSession) && c.reverseCalls < 128 && c.reverseBytes+len(frame.Params) <= maxObservationBytes
@@ -163,7 +189,20 @@ func (c *Client) prepareNativeRequest(_ context.Context, frame acp.ReceiveReques
 		}
 		var value any
 		var err error
-		if private != nil {
+		if child != nil {
+			current := func() bool {
+				c.mu.Lock()
+				defer c.mu.Unlock()
+				return c.turn == t && c.approvalChildLocked(identity, projection) == child && child.runs == generation
+			}
+			if !current() {
+				return inactive()
+			}
+			value, err = c.runChildInteraction(call, t, caps, method, params, identity, projection)
+			if !current() {
+				return inactive()
+			}
+		} else if private != nil {
 			value, err = c.runPrivateInteraction(call, t, caps, *private)
 		} else {
 			value, err = c.runCallback(call, t, peer, caps, method, params)
@@ -408,6 +447,8 @@ func (c *Client) permission(ctx context.Context, t *turn, request acp.RequestPer
 	if c.host.RequestPermission == nil || request.SessionId != t.session.id {
 		return cancelledPermission(), nil
 	}
+	delete(request.Meta, "acp-go/subagent")
+	delete(request.ToolCall.Meta, "acp-go/subagent")
 	response, err := c.host.RequestPermission(ctx, t.scope, request)
 	if err == nil && (response.Outcome.Selected == nil || !approvalOption(request, response.Outcome.Selected.OptionId)) {
 		return cancelledPermission(), nil
@@ -509,6 +550,16 @@ func (c *Client) prepareMCP(frame acp.ReceiveRequest) reverseHandler {
 }
 
 func (c *Client) receivePrivateNotification(frame acp.ReceiveNotification) {
+	if read := c.opts.Protocol.ReadSubagent; read != nil && c.peer == nil && len(frame.Params) <= maxOpeningBytes {
+		if event, handled := read(SubagentFrame{Method: frame.Method, Raw: frame.Params}); handled {
+			c.mu.Lock()
+			if !c.closed && c.peer == nil {
+				c.applyChildLocked(event, false, nil, len(frame.Params))
+			}
+			c.mu.Unlock()
+			return
+		}
+	}
 	if codec := c.opts.Protocol.Private; codec != nil && len(frame.Params) <= maxOpeningBytes {
 		if progress, err, handled := codec.DecodeProgress(frame.Method, frame.Params); handled {
 			if err == nil {
@@ -615,4 +666,76 @@ func (c *Client) HandleExtensionMethod(ctx context.Context, method string, raw j
 	defer cancel()
 	r := send[json.RawMessage](conn, op, method, raw)
 	return r.Result, receiptFailure(r, method)
+}
+
+// Only a live child of the originating invocation can request interaction.
+// Neither a session reference nor a child-local tool name authorizes a request.
+func (c *Client) approvalChildLocked(id CallbackIdentity, projection *SubagentEvent) *childSession {
+	t := c.turn
+	if c.closed || t == nil || !t.writing || t.cancelled || t.terminal || c.host.Observe == nil {
+		return nil
+	}
+	ch := t.session.childIDs[id.SessionID]
+	if projection != nil {
+		if id.SessionID != t.session.id || projection.Parent != id.SessionID || projection.Agent.ID == "" {
+			return nil
+		}
+		ch = t.session.children[projection.Agent.ID]
+		if ch == nil || ch.agent.DelegationOnly != projection.Agent.DelegationOnly || ch.sessionID != projection.Session {
+			return nil
+		}
+	}
+	if ch == nil || ch.scope != t.scope || childTerminal(ch.agent.Status) || ch.agent.Status == "idle" {
+		return nil
+	}
+	if id.ToolID != "" {
+		if !ch.tools[string(id.ToolID)] {
+			return nil
+		}
+	}
+	for parent := ch; parent != nil; parent = t.session.children[parent.agent.ParentID] {
+		if parent.restricted || parent.scope != t.scope {
+			return nil
+		}
+	}
+	return ch
+}
+
+func (c *Client) runChildInteraction(ctx context.Context, t *turn, caps acp.ClientCapabilities, method string, params json.RawMessage, id CallbackIdentity, projection *SubagentEvent) (any, error) {
+	// Preserve the JSON-RPC request and option IDs on the wire. Namespace only
+	// the host-side display identity so a child cannot replace a root approval.
+	var owner string
+	if projection != nil {
+		owner = projection.Agent.ID
+	}
+	tuple, _ := json.Marshal([]string{t.scope.NativeInvocationID, string(id.SessionID), owner, string(id.ToolID)})
+	digest := sha256.Sum256(tuple)
+	toolID := acp.ToolCallId("child-" + hex.EncodeToString(digest[:]))
+	if method == acp.ClientMethodSessionRequestPermission {
+		var request acp.RequestPermissionRequest
+		if json.Unmarshal(params, &request) != nil || request.SessionId != id.SessionID || request.ToolCall.ToolCallId == "" {
+			return cancelledPermission(), nil
+		}
+		request.SessionId, request.ToolCall.ToolCallId = t.session.id, toolID
+		for _, meta := range []map[string]any{request.Meta, request.ToolCall.Meta} {
+			delete(meta, "sessionId")
+			delete(meta, "toolCallId")
+		}
+		return c.permission(ctx, t, request)
+	}
+	var request acp.UnstableCreateElicitationRequest
+	if json.Unmarshal(params, &request) != nil || request.Form == nil {
+		return acp.NewUnstableCreateElicitationResponseCancel(), nil
+	}
+	request.Form.Meta = copyMeta(request.Form.Meta)
+	delete(request.Form.Meta, "acp-go/subagent")
+	if id.ToolID != "" {
+		request.Form.Meta["toolCallId"] = string(toolID)
+	}
+	return c.elicitation(ctx, t, caps, request)
+}
+
+func matchingCallbackField(meta map[string]any, key, want string) bool {
+	value, exists := meta[key]
+	return !exists || value == want
 }

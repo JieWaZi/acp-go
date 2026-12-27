@@ -94,6 +94,7 @@ func NewClient(ctx context.Context, options Options, host agentclient.HostCallba
 		},
 		RuntimeID: options.RuntimeID, Logger: options.Logger,
 		Protocol: acpclient.Protocol{
+			ReadSubagent: qoderChild,
 			// Preserve unknown counters from builds without the verified receipt.
 			PromptUsage:        acpclient.UsageUnattributed,
 			ReadPromptUsage:    readPromptUsage,
