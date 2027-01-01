@@ -36,7 +36,7 @@ func TestClaudeToolStreamAndResults(t *testing.T) {
 			finished[update.ToolCallId] = update
 		}
 	}
-	if len(starts) != 5 || len(finished) != 5 || starts["edit"] == nil || finished["edit"] == nil {
+	if len(starts) != 7 || len(finished) != 7 || starts["edit"] == nil || finished["edit"] == nil {
 		t.Fatalf("starts=%v finished=%v", starts, finished)
 	}
 	if refresh == nil || refresh.ToolCallId != "edit" || len(refresh.Locations) != 1 || refresh.Locations[0].Path != "/tmp/a" || refresh.RawInput.(map[string]any)["old_string"] != "a" {
@@ -52,6 +52,12 @@ func TestClaudeToolStreamAndResults(t *testing.T) {
 	if len(edit.Locations) != 2 || len(edit.Content) != 2 || *edit.Locations[0].Line != 7 || *edit.Locations[1].Line != 15 ||
 		*edit.Content[0].Diff.OldText != "keep\na" || edit.Content[0].Diff.NewText != "keep\nb" || edit.Content[1].Diff.OldText != nil || edit.Content[1].Diff.NewText != "new" {
 		t.Fatalf("edit = %+v", edit)
+	}
+	if hits, ok := finished["lookup"].RawOutput.([]any); !ok || len(hits) != 1 || hits[0].(map[string]any)["url"] != "https://example.org/docs" || *finished["lookup"].Status != acp.ToolCallStatusCompleted {
+		t.Fatalf("missing search result: %+v", finished["lookup"])
+	}
+	if refs := finished["tools"].Content; len(refs) != 2 || refs[0].Content.Content.Text.Text != "Read" || refs[1].Content.Content.Text.Text != "ready" {
+		t.Fatalf("tool reference missing: %+v", refs)
 	}
 	if starts["server"].Kind != acp.ToolKindFetch || *finished["server"].Status != acp.ToolCallStatusFailed {
 		t.Fatalf("server error = %+v", finished["server"])

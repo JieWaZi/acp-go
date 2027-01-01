@@ -38,6 +38,9 @@ type Protocol struct {
 	BlockUntypedExtensions bool
 	// ReadPromptEvidence interprets provider-specific input, turn identity and failure fields.
 	ReadPromptEvidence func(acp.StopReason, string, map[string]any) PromptEvidence
+	// NormalizeTool adapts a private copy of a tool observation before host delivery.
+	// Permission requests and native routing identities stay on the original wire contract.
+	NormalizeTool func(*acp.SessionUpdate)
 	// NormalizeUsage decodes auxiliary observations and corrects fields with different native meanings.
 	NormalizeUsage func(*acp.SessionUsageUpdate) *acpmeta.UsageObservation
 	// ModelScope is session-scoped unless the native process shares a model.

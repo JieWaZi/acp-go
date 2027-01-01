@@ -78,6 +78,8 @@ type ContentBlock struct {
 	ID string `json:"id,omitempty"`
 	// Name 是工具名称。
 	Name string `json:"name,omitempty"`
+	// ToolName 是 tool_reference 返回的工具名。
+	ToolName string `json:"tool_name,omitempty"`
 	// Input 保留工具输入的原始 JSON。
 	Input json.RawMessage `json:"input,omitempty"`
 	// PartialJSON 是工具输入流的 JSON 字符串增量。

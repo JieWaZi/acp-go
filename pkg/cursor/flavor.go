@@ -16,7 +16,8 @@ const observedVersion = "2026.10.22-27dcf5f"
 
 func cursorProtocol(c *Client) acpclient.Protocol {
 	protocol := acpclient.Protocol{
-		ModelScope: acpclient.ModelPerProcess,
+		ModelScope:    acpclient.ModelPerProcess,
+		NormalizeTool: normalizeCursorTool,
 		// Cursor 2026.10.22 ACP completion responses omit usage; attribution of other counters is unverified.
 		PromptUsage:     acpclient.UsageUnattributed,
 		ExecutionOption: func(category acp.SessionConfigOptionCategory) bool { return category == "model_config" },
@@ -68,4 +69,29 @@ func classifyCursorText(version, text string) acpclient.TextClass {
 		return acpclient.TextAuthenticationLost
 	}
 	return acpclient.TextAnswer
+}
+
+// Only Cursor's explicit null-device marker makes the following path header
+// synthetic. A missing old body can also describe an edit with no changes.
+func normalizeCursorTool(update *acp.SessionUpdate) {
+	var blocks []acp.ToolCallContent
+	if call := update.ToolCall; call != nil {
+		blocks = call.Content
+	} else if change := update.ToolCallUpdate; change != nil {
+		blocks = change.Content
+	}
+	for _, block := range blocks {
+		diff := block.Diff
+		if diff == nil {
+			continue
+		}
+		if diff.OldText == nil {
+			diff.OldText = acp.Ptr("")
+		} else if *diff.OldText == "-- /dev/null" {
+			diff.OldText = nil
+			if strings.HasPrefix(diff.NewText, "++ b/") {
+				_, diff.NewText, _ = strings.Cut(diff.NewText, "\n")
+			}
+		}
+	}
 }

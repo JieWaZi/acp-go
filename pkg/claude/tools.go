@@ -389,8 +389,13 @@ func (s *session) finishToolLocked(block protocol.ContentBlock, parent *string, 
 			content = append(content, acp.ToolContent(acp.TextBlock(*text)))
 		} else if parts := decodeOptional[[]protocol.ContentBlock](block.Content); parts != nil {
 			for _, part := range *parts {
-				if part.Type == "text" {
+				switch part.Type {
+				case "text":
 					content = append(content, acp.ToolContent(acp.TextBlock(part.Text)))
+				case "tool_reference":
+					if name := strings.TrimSpace(part.ToolName); name != "" {
+						content = append(content, acp.ToolContent(acp.TextBlock(name)))
+					}
 				}
 			}
 		}

@@ -199,6 +199,15 @@ func TestCursorFixture(t *testing.T) {
 				reply(msg.ID, map[string]any{"stopReason": "future_reason"})
 				continue
 			}
+			if scenario == "diff" {
+				notify("one", "tool_call", map[string]any{"toolCallId": "file", "title": "Edit", "kind": "edit", "status": "in_progress", "content": []any{
+					map[string]any{"type": "diff", "path": "a", "oldText": "-- /dev/null", "newText": "++ b/a\nhello\n"},
+				}})
+				notify("one", "tool_call_update", map[string]any{"toolCallId": "file", "status": "completed", "content": []any{
+					map[string]any{"type": "diff", "path": "b", "newText": "++ b/keep\nbody"},
+					map[string]any{"type": "diff", "path": "c", "oldText": "old", "newText": "++ b/c\nbody"},
+				}})
+			}
 			if scenario == "interaction" {
 				_ = encoder.Encode(map[string]any{"jsonrpc": "2.0", "id": 9000, "method": "cursor/ask_question", "params": map[string]any{
 					"sessionId": "one", "toolCallId": "question", "title": "Choose", "questions": []any{
@@ -1775,5 +1784,30 @@ func TestDashboardSplitUsagePreservesReportedTotal(t *testing.T) {
 		if window.Kind != []string{"primary", "secondary", "total"}[i] || window.Category != []string{"auto", "api", "total"}[i] || window.UsedPercent == nil || *window.UsedPercent != []float64{0, 36.8, 12}[i] {
 			t.Fatalf("window %d = %+v", i, window)
 		}
+	}
+}
+
+func TestCursorDiffObservations(t *testing.T) {
+	updates := make(chan []acp.ToolCallContent, 2)
+	client, ctx, trace := candidate(t, "diff", agentclient.HostCallbacks{Observe: func(_ context.Context, _ agentclient.Scope, note acp.SessionNotification) error {
+		if u := note.Update.ToolCall; u != nil {
+			updates <- u.Content
+		}
+		if u := note.Update.ToolCallUpdate; u != nil {
+			updates <- u.Content
+		}
+		return nil
+	}})
+	openOne(t, client, ctx, trace)
+	requireStopReason(t, reserve(t, client, ctx, agentclient.PromptOptions{})(), acp.StopReasonEndTurn)
+	if len(updates) != 2 {
+		t.Fatalf("expected start and update, got %d", len(updates))
+	}
+	start, end := <-updates, <-updates
+	if len(start) != 1 || start[0].Diff == nil || start[0].Diff.OldText != nil || start[0].Diff.NewText != "hello\n" {
+		t.Errorf("new file: %+v", start)
+	}
+	if len(end) != 2 || end[0].Diff == nil || end[0].Diff.OldText == nil || *end[0].Diff.OldText != "" || end[0].Diff.NewText != "++ b/keep\nbody" || end[1].Diff == nil || end[1].Diff.NewText != "++ b/c\nbody" {
+		t.Errorf("edits: %+v", end)
 	}
 }

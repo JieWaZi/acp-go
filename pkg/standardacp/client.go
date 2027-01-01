@@ -93,6 +93,7 @@ func NewClient(ctx context.Context, options Options, host agentclient.HostCallba
 	args := []string{"acp"}
 	switch options.Provider {
 	case Antigravity:
+		protocol.NormalizeTool = normalizeAntigravityTool
 		// The ACP front process multiplexes sessions. Keep each workspace in its own worker.
 		args = append(args, "--process-per-session")
 		environment = append(environment, "AGY_CLI_DISABLE_AUTO_UPDATE=true")

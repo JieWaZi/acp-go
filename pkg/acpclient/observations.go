@@ -375,6 +375,9 @@ func (c *Client) deliver() {
 				if cloneErr != nil {
 					err = errors.New("invalid ACP agent observation")
 				} else {
+					if normalize := c.opts.Protocol.NormalizeTool; normalize != nil && (note.Update.ToolCall != nil || note.Update.ToolCallUpdate != nil) {
+						normalize(&note.Update)
+					}
 					err = c.host.Observe(ctx, o.scope, note)
 				}
 			}

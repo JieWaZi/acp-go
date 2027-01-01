@@ -763,16 +763,11 @@ func TestAntigravityLaunchDirectories(t *testing.T) {
 
 func TestAntigravityNativeSession(t *testing.T) {
 	cwd := t.TempDir()
-	updates := make(chan string, 2)
+	updates := make(chan acp.SessionUpdate, 4)
 	client, ctx := newFixtureClient(t, standardacp.Antigravity, cwd, agentclient.HostCallbacks{
 		Observe: func(_ context.Context, scope agentclient.Scope, n acp.SessionNotification) error {
-			if scope.HostInvocationID == "tools" {
-				if u := n.Update.ToolCall; u != nil {
-					updates <- "start:" + string(u.ToolCallId)
-				}
-				if u := n.Update.ToolCallUpdate; u != nil {
-					updates <- "finish:" + string(u.ToolCallId)
-				}
+			if scope.HostInvocationID == "tools" && (n.Update.ToolCall != nil || n.Update.ToolCallUpdate != nil) {
+				updates <- n.Update
 			}
 			return nil
 		},
@@ -798,15 +793,32 @@ func TestAntigravityNativeSession(t *testing.T) {
 	if result.Outcome == nil || result.Outcome.OperationError != nil || result.Outcome.NativeFailure != nil {
 		t.Fatalf("tool result: %+v", result)
 	}
-	for _, want := range []string{"start:read", "finish:read"} {
+	next := func() acp.SessionUpdate {
+		t.Helper()
 		select {
-		case got := <-updates:
-			if got != want {
-				t.Fatalf("tool order: got %q, want %q", got, want)
-			}
+		case update := <-updates:
+			return update
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
+			return acp.SessionUpdate{}
 		}
+	}
+	read, done := next().ToolCall, next().ToolCallUpdate
+	if read == nil || done == nil || read.ToolCallId != "read" || done.ToolCallId != read.ToolCallId {
+		t.Fatalf("unexpected read sequence: %+v %+v", read, done)
+	}
+	if args, ok := read.RawInput.(map[string]any); !ok || args["file_path"] != "/tmp/data" {
+		t.Fatalf("read input: %+v", read.RawInput)
+	}
+	cmd, finish := next().ToolCall, next().ToolCallUpdate
+	if cmd == nil || finish == nil || cmd.ToolCallId != "cmd" || finish.ToolCallId != cmd.ToolCallId {
+		t.Fatalf("unexpected command sequence: %+v %+v", cmd, finish)
+	}
+	if args, ok := cmd.RawInput.(map[string]any); !ok || args["command"] != "pwd" || args["cwd"] != "/tmp" {
+		t.Fatalf("command input: %+v", cmd.RawInput)
+	}
+	if result, ok := finish.RawOutput.(map[string]any); !ok || result["stdout"] != "/tmp" || result["exitCode"] != float64(0) {
+		t.Fatalf("command output: %+v", finish.RawOutput)
 	}
 	resumed, err := client.ResumeSession(ctx, acp.ResumeSessionRequest{Cwd: cwd, SessionId: s.SessionId})
 	if err != nil || resumed.Modes == nil || resumed.Modes.CurrentModeId != "auto" {
@@ -1132,8 +1144,10 @@ func TestStandardACPProcess(t *testing.T) {
 					os.Exit(78)
 				}
 				for _, update := range []jsonObject{
-					{"sessionUpdate": "tool_call", "toolCallId": "read", "kind": "read", "title": "Read", "status": "in_progress"},
+					{"sessionUpdate": "tool_call", "toolCallId": "read", "kind": "read", "title": "Read", "status": "in_progress", "rawInput": jsonObject{"AbsolutePath": "/tmp/data"}},
 					{"sessionUpdate": "tool_call_update", "toolCallId": "read", "status": "completed"},
+					{"sessionUpdate": "tool_call", "toolCallId": "cmd", "title": "Run", "kind": "execute", "status": "in_progress", "rawInput": jsonObject{"CommandLine": "pwd", "WorkingDirectory": "/tmp"}},
+					{"sessionUpdate": "tool_call_update", "toolCallId": "cmd", "status": "completed", "rawOutput": jsonObject{"combined_output": "/tmp", "exit_code": 0}},
 				} {
 					_ = out.Encode(jsonObject{"jsonrpc": "2.0", "method": "session/update", "params": jsonObject{"sessionId": request.Params["sessionId"], "update": update}})
 				}

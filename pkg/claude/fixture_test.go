@@ -455,6 +455,9 @@ func (f *fixture) user(frame fixtureFrame) {
 				{"type":"tool_use","id":"grep","name":"Grep","input":{"path":"/tmp"}},
 				{"type":"mcp_tool_use","id":"mcp","name":"lookup","input":{"key":"k"}},
 				{"type":"mcp_tool_result","tool_use_id":"mcp","content":"found"},
+				{"type":"server_tool_use","id":"lookup","name":"web_search","input":{"query":"protocol"}},
+				{"type":"web_search_tool_result","tool_use_id":"lookup","content":[{"type":"web_search_result","title":"ACP","url":"https://example.org/docs"}]},
+				{"type":"tool_use","id":"tools","name":"ToolSearch","input":{"query":"select:Read"}},
 				{"type":"server_tool_use","id":"server","name":"web_search","input":{"query":"q"}},
 				{"type":"web_search_tool_result","tool_use_id":"server","content":{"type":"web_search_tool_result_error","error_code":"too_many_requests"}}
 			]`),
@@ -463,6 +466,7 @@ func (f *fixture) user(frame fixtureFrame) {
 			"tool_use_result": json.RawMessage(`{"filePath":"/tmp/a","structuredPatch":[{"newStart":7,"lines":[" keep","-a","+b"]},{"newStart":15,"lines":["+new"]}]}`),
 		})
 		f.emit(map[string]any{"type": "user", "message": json.RawMessage(`{"role":"user","content":[
+			{"type":"tool_result","tool_use_id":"tools","content":[{"type":"tool_reference","tool_name":"Read"},{"type":"text","text":"ready"}]},
 			{"type":"tool_result","tool_use_id":"read","content":"read result"},
 			{"type":"tool_result","tool_use_id":"grep","content":"grep error","is_error":true}
 		]}`), "tool_use_result": "ambiguous"})
