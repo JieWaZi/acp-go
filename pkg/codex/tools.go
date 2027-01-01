@@ -133,8 +133,6 @@ func toolCall(item protocol.ThreadItem, complete bool) *acp.SessionUpdateToolCal
 	case "sleep":
 		call.Title = "Sleep"
 		call.RawInput = map[string]any{"durationMs": item.DurationMS}
-	case "contextCompaction":
-		call.Kind, call.Title = acp.ToolKindThink, "Compact conversation"
 	default:
 		return nil
 	}

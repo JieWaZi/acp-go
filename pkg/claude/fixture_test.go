@@ -462,6 +462,18 @@ func (f *fixture) user(frame fixtureFrame) {
 				{"type":"web_search_tool_result","tool_use_id":"server","content":{"type":"web_search_tool_result_error","error_code":"too_many_requests"}}
 			]`),
 		}})
+		for _, frame := range []string{
+			`{"type":"system","subtype":"compact_boundary","uuid":"child","parent_tool_use_id":"task","compact_metadata":{"trigger":"auto"}}`,
+			`{"type":"system","subtype":"compact_boundary","uuid":"failed","compact_result":"failed"}`,
+			`{"type":"system","subtype":"compact_boundary","uuid":"cmp","compact_metadata":{"trigger":"auto","pre_tokens":900,"post_tokens":120}}`,
+			`{"type":"system","subtype":"compact_boundary","uuid":"cmp","compact_metadata":{"trigger":"auto"}}`,
+		} {
+			var msg map[string]any
+			if json.Unmarshal([]byte(frame), &msg) != nil {
+				panic("bad fixture")
+			}
+			f.emit(msg)
+		}
 		f.emit(map[string]any{"type": "user", "message": json.RawMessage(`{"role":"user","content":[{"type":"tool_result","tool_use_id":"edit","content":"edited"}]}`),
 			"tool_use_result": json.RawMessage(`{"filePath":"/tmp/a","structuredPatch":[{"newStart":7,"lines":[" keep","-a","+b"]},{"newStart":15,"lines":["+new"]}]}`),
 		})

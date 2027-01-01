@@ -50,6 +50,10 @@ func (c *Client) replayHistory(ctx context.Context, s *session, inline []protoco
 			if item.Text != nil {
 				updates = append(updates, agentMessage(item.ID, *item.Text, acpmeta.MessagePhaseUnknown, true, nil))
 			}
+		case "contextCompaction":
+			if value(item.Status) == "" || value(item.Status) == "completed" {
+				return c.host.Observe(ctx, agentclient.Scope{SessionID: s.id}, acpmeta.ContextCompaction{}.Notification(s.id))
+			}
 		case "reasoning":
 			for _, text := range item.Summary {
 				updates = append(updates, acp.UpdateAgentThoughtText(text))

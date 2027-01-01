@@ -112,17 +112,30 @@ func (c *Client) receive(frame acp.ReceiveNotification) {
 		ConfigOptions json.RawMessage `json:"configOptions"`
 		// Status reports completion of an optional native compaction notification.
 		Status string `json:"status"`
+		// CompactionID correlates explicit reports, independent of usage estimates.
+		CompactionID string `json:"compactionId"`
 	}
 	if json.Unmarshal(raw.Update, &discriminator) != nil {
 		return
 	}
 	if discriminator.Kind == "compaction_update" && discriminator.Status == "completed" {
 		c.mu.Lock()
+		defer c.mu.Unlock()
 		if s := c.sessions[raw.ID]; s != nil && !c.closed {
+			if t := c.turn; t != nil && t.session == s && t.writing && !t.terminal {
+				id := discriminator.CompactionID
+				if t.compactions[id] || len(t.compactions) >= 128 || len(id) > 512 {
+					return
+				}
+				if t.compactions == nil {
+					t.compactions = make(map[string]bool)
+				}
+				t.compactions[id] = true
+				c.enqueueLocked(t.delivery, t.scope, acpmeta.ContextCompaction{}.Notification(s.id), len(frame.Params))
+			}
 			s.instructionEpoch++
 			s.instructionPrompts = 0
 		}
-		c.mu.Unlock()
 		return
 	}
 	update := receivedUpdate{sequence: frame.Sequence, size: len(frame.Params), id: raw.ID}

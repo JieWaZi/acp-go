@@ -200,6 +200,9 @@ func TestCursorFixture(t *testing.T) {
 				continue
 			}
 			if scenario == "diff" {
+				for _, status := range []string{"in_progress", "failed", "completed", "completed"} {
+					notify("one", "compaction_update", map[string]any{"status": status, "compactionId": "cmp", "summary": "private"})
+				}
 				notify("one", "tool_call", map[string]any{"toolCallId": "file", "title": "Edit", "kind": "edit", "status": "in_progress", "content": []any{
 					map[string]any{"type": "diff", "path": "a", "oldText": "-- /dev/null", "newText": "++ b/a\nhello\n"},
 				}})
@@ -1788,8 +1791,12 @@ func TestDashboardSplitUsagePreservesReportedTotal(t *testing.T) {
 }
 
 func TestCursorDiffObservations(t *testing.T) {
+	boundaries := make(chan bool, 8)
 	updates := make(chan []acp.ToolCallContent, 2)
 	client, ctx, trace := candidate(t, "diff", agentclient.HostCallbacks{Observe: func(_ context.Context, _ agentclient.Scope, note acp.SessionNotification) error {
+		if _, ok := acpmeta.ReadContextCompaction(note); ok {
+			boundaries <- true
+		}
 		if u := note.Update.ToolCall; u != nil {
 			updates <- u.Content
 		}
@@ -1802,6 +1809,9 @@ func TestCursorDiffObservations(t *testing.T) {
 	requireStopReason(t, reserve(t, client, ctx, agentclient.PromptOptions{})(), acp.StopReasonEndTurn)
 	if len(updates) != 2 {
 		t.Fatalf("expected start and update, got %d", len(updates))
+	}
+	if len(boundaries) != 1 {
+		t.Errorf("compaction boundaries: %d", len(boundaries))
 	}
 	start, end := <-updates, <-updates
 	if len(start) != 1 || start[0].Diff == nil || start[0].Diff.OldText != nil || start[0].Diff.NewText != "hello\n" {

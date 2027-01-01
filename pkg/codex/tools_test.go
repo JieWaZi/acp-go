@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	acp "github.com/JieWaZi/acp-go-sdk"
+	"github.com/JieWaZi/acp-go/pkg/acpmeta"
 	"github.com/JieWaZi/acp-go/pkg/agentclient"
 )
 
@@ -26,6 +27,11 @@ var toolEvents = []struct {
 	{"item/completed", `{"item":{"id":"edit","type":"fileChange","status":"completed","changes":[{"path":"old","kind":{"type":"update","move_path":"new"},"diff":"@@ -1 +1 @@"}]}}`},
 	{"item/fileChange/patchUpdated", `{"itemId":"edit","changes":[{"path":"late","kind":{"type":"delete"},"diff":"stale"}]}`},
 	{"item/fileChange/outputDelta", `{"itemId":"edit","delta":"late"}`},
+	{"thread/tokenUsage/updated", `{"tokenUsage":{"last":{"totalTokens":900},"total":{"totalTokens":1000}}}`},
+	{"item/started", `{"item":{"id":"cmp","type":"contextCompaction"}}`},
+	{"thread/tokenUsage/updated", `{"tokenUsage":{"last":{"totalTokens":120},"total":{"totalTokens":1000}}}`},
+	{"item/completed", `{"item":{"id":"cmp","type":"contextCompaction"}}`},
+	{"thread/compacted", `{}`},
 	{"item/started", `{"item":{"id":"web","type":"webSearch","query":""}}`},
 	{"item/completed", `{"item":{"id":"web","type":"webSearch","query":"","action":{"type":"openPage","url":"https://example.org"},"results":[{"title":"Title"}]}}`},
 	{"item/completed", `{"item":{"id":"read","type":"commandExecution","command":"cat a","cwd":"/tmp","commandActions":[{"type":"read","command":"cat a","name":"a","path":"/tmp/a"}],"aggregatedOutput":"file","exitCode":0,"status":"completed"}}`},
@@ -45,12 +51,16 @@ var toolEvents = []struct {
 }
 
 func TestCodexToolLifecycleAndHistory(t *testing.T) {
+	boundaries := make(chan acpmeta.ContextCompaction, 8)
 	calls := make(map[acp.ToolCallId]*acp.SessionUpdateToolCall)
 	var changes []*acp.SessionToolCallUpdate
 	var history *acp.SessionUpdateToolCall
 	count := 0
 	c, ctx, session, trace := newFixture(t, "tool_projection", agentclient.HostCallbacks{
 		Observe: func(_ context.Context, scope agentclient.Scope, n acp.SessionNotification) error {
+			if c, ok := acpmeta.ReadContextCompaction(n); ok {
+				boundaries <- c
+			}
 			if call := n.Update.ToolCall; call != nil {
 				if scope.NativeInvocationID == "" {
 					history = call
@@ -66,6 +76,12 @@ func TestCodexToolLifecycleAndHistory(t *testing.T) {
 		},
 	})
 	result := reserve(t, c, ctx, session, agentclient.PromptOptions{})()
+	if len(boundaries) != 1 {
+		t.Fatalf("compaction count: %d", len(boundaries))
+	}
+	if boundary := <-boundaries; boundary.TokensBefore != 900 || boundary.TokensAfter != 120 {
+		t.Fatalf("compaction sizes: %+v", boundary)
+	}
 	if result.Outcome == nil || result.Outcome.DeliveryError != nil || count != 13 || len(changes) != 4 {
 		t.Fatalf("tool count = %d, updates = %d, outcome = %+v", count, len(changes), result.Outcome)
 	}

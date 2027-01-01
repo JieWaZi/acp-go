@@ -75,6 +75,10 @@ type turn struct {
 	autonomous bool
 	// compact distinguishes native compaction from a user prompt.
 	compact bool
+	// compacted folds the legacy notification and canonical item into one boundary.
+	compacted bool
+	// compaction collects context sizes only between the start and completion.
+	compaction *acpmeta.ContextCompaction
 	// writing is the linearized decision to allow native write.
 	writing bool
 	// tierRevision is the last native tier report when this turn allowed its write.

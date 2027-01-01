@@ -215,6 +215,10 @@ type ConversationResetMessage struct {
 
 // SystemMessage carries native system events without dedicated message types.
 type SystemMessage struct {
+	// ParentToolUseID and AgentID distinguish a child boundary from the root transcript.
+	ParentToolUseID string `json:"parent_tool_use_id,omitempty"`
+	// AgentID identifies a child agent even when its parent tool is absent.
+	AgentID string `json:"agent_id,omitempty"`
 	// RetractedMessages identifies frames removed by native refusal fallback.
 	RetractedMessages []string `json:"retracted_message_uuids,omitempty"`
 	// FallbackScope distinguishes main-session fallback from sidechain fallback.
@@ -1064,6 +1068,10 @@ type MCPStatusResponse struct {
 
 // CompactMetadata describes a native compaction boundary.
 type CompactMetadata struct {
+	// PreTokens is the provider-reported context size before compaction.
+	PreTokens int64 `json:"pre_tokens,omitempty"`
+	// PostTokens is the provider-reported context size after compaction.
+	PostTokens int64 `json:"post_tokens,omitempty"`
 	// Trigger distinguishes manual requests from automatic compaction.
 	Trigger string `json:"trigger"`
 }

@@ -250,7 +250,24 @@ func (s *session) associateResultLocked(identity protocol.TurnIdentity, gap bool
 // observeCompactionLocked records manual command evidence at the boundary.
 // Generic status and automatic boundaries have no manual input provenance.
 func (s *session) observeCompactionLocked(m *protocol.SystemMessage) {
-	if m.Subtype != "compact_boundary" || m.CompactMetadata == nil || m.CompactMetadata.Trigger != "manual" {
+	if m.Subtype != "compact_boundary" || m.CompactResult == "failed" || m.ParentToolUseID != "" || m.AgentID != "" || (m.SessionID != "" && m.SessionID != string(s.id)) {
+		return
+	}
+	if m.CompactMetadata == nil || m.CompactMetadata.Trigger != "manual" {
+		inv := s.current
+		if inv == nil || inv.compact || inv.boundaries[m.UUID] || len(inv.boundaries) >= maxRememberedIDs {
+			return
+		}
+		if inv.boundaries == nil {
+			inv.boundaries = make(map[string]bool)
+		}
+		inv.boundaries[m.UUID] = true
+		var boundary acpmeta.ContextCompaction
+		if data := m.CompactMetadata; data != nil {
+			boundary.TokensBefore, boundary.TokensAfter = data.PreTokens, data.PostTokens
+		}
+		note := boundary.Notification(s.id)
+		s.sendTurnLocked(inv, note.Update, note.Meta)
 		return
 	}
 	inv := s.observeLivenessLocked()

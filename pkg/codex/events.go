@@ -125,6 +125,9 @@ func (c *Client) receiveLocked(method string, raw json.RawMessage) {
 	if id == "" {
 		id = event.Turn.ID
 	}
+	if id == "" && method == "thread/compacted" {
+		id = value(t.outcome.Turn.NativeTurnID)
+	}
 	if id == "" {
 		return
 	}
@@ -158,6 +161,8 @@ func (c *Client) receiveLocked(method string, raw json.RawMessage) {
 		}
 	case "turn/completed":
 		c.captureTerminalLocked(t, event.Turn)
+	case "thread/compacted":
+		c.compactedLocked(t)
 	case "thread/tokenUsage/updated":
 		var update tokenUsageEvent
 		if json.Unmarshal(raw, &update) == nil {
@@ -249,11 +254,30 @@ func messageMeta(id, phase string, complete bool, replacement *string) map[strin
 	return acpmeta.WithMessageInfo(meta, acpmeta.MessageInfo{Phase: phase, Complete: complete, Source: source, ReplacementText: replacement})
 }
 
+func (c *Client) compactedLocked(t *turn) {
+	if t.compacted || t.compact {
+		return
+	}
+	t.compacted = true
+	var boundary acpmeta.ContextCompaction
+	if t.compaction != nil {
+		boundary = *t.compaction
+	}
+	note := boundary.Notification(t.session.id)
+	c.queueLocked(t, note.Update, note.Meta)
+}
+
 func (c *Client) receiveItemLocked(t *turn, item protocol.ThreadItem, complete bool) {
 	if item.ID == "" {
 		return
 	}
 	switch item.Type {
+	case "contextCompaction":
+		if !complete && t.compaction == nil {
+			t.compaction = &acpmeta.ContextCompaction{TokensBefore: value(t.contextUsage.UsedTokens)}
+		} else if complete && (value(item.Status) == "" || value(item.Status) == "completed") {
+			c.compactedLocked(t)
+		}
 	case "userMessage":
 		if id := value(item.ClientID); id != "" {
 			if _, steered := t.steerInputs[id]; steered {
@@ -529,6 +553,14 @@ func (t *turn) breakUsageContinuity() {
 }
 
 func (c *Client) captureUsageLocked(t *turn, snapshot tokenSnapshot) {
+	// A summarization request can consume tokens; only a restatement with
+	// the same cumulative count proves the resulting context occupancy.
+	if boundary := t.compaction; boundary != nil && !t.compacted && snapshot.Last != nil {
+		boundary.TokensAfter = 0
+		if t.previous != nil && snapshot.Total != nil && snapshot.Total.Context != nil && value(t.previous.total.Context) == *snapshot.Total.Context {
+			boundary.TokensAfter = value(snapshot.Last.Context)
+		}
+	}
 	previous := t.usage
 	t.turnUsage.capture(snapshot)
 	t.session.usageCheckpoint = t.previous

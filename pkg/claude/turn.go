@@ -65,18 +65,20 @@ type input struct {
 
 type invocation struct {
 	// outcome is accumulated by the ordered reader and frozen before delivery.
-	outcome         agentclient.NativeOutcome
-	scope           agentclient.Scope
-	inputs          []*input
-	seenInputs      map[string]struct{}
-	ctx             context.Context
-	cancel          context.CancelFunc
-	terminal        bool
-	sealedAt        time.Time
-	finalized       bool
-	opening         nativeOpening
-	compact         bool
-	manualCompact   *input
+	outcome       agentclient.NativeOutcome
+	scope         agentclient.Scope
+	inputs        []*input
+	seenInputs    map[string]struct{}
+	ctx           context.Context
+	cancel        context.CancelFunc
+	terminal      bool
+	sealedAt      time.Time
+	finalized     bool
+	opening       nativeOpening
+	compact       bool
+	manualCompact *input
+	// boundaries deduplicates root compaction frames within this invocation.
+	boundaries      map[string]bool
 	cancelRequested bool
 	closed          chan struct{}
 	deliveryErr     error

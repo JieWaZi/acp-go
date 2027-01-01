@@ -5,18 +5,29 @@ import (
 	"testing"
 
 	acp "github.com/JieWaZi/acp-go-sdk"
+	"github.com/JieWaZi/acp-go/pkg/acpmeta"
 	agentclient "github.com/JieWaZi/acp-go/pkg/agentclient"
 )
 
 func TestClaudeToolStreamAndResults(t *testing.T) {
+	boundaries := make(chan acpmeta.ContextCompaction, 8)
 	updates := make(chan acp.SessionUpdate, 16)
 	client, _, ctx := startMode(t, agentclient.HostCallbacks{Observe: func(_ context.Context, _ agentclient.Scope, n acp.SessionNotification) error {
+		if c, ok := acpmeta.ReadContextCompaction(n); ok {
+			boundaries <- c
+		}
 		if n.Update.ToolCall != nil || n.Update.ToolCallUpdate != nil {
 			updates <- n.Update
 		}
 		return nil
 	}}, "tool-projection", nil)
 	result := receive(t, ctx, launchPrompt(t, client, ctx, "edit"))
+	if len(boundaries) != 1 {
+		t.Fatalf("compaction count: %d", len(boundaries))
+	}
+	if boundary := <-boundaries; boundary.TokensBefore != 900 || boundary.TokensAfter != 120 {
+		t.Fatalf("compaction sizes: %+v", boundary)
+	}
 	if result.Outcome == nil || result.Outcome.OperationError != nil {
 		t.Fatalf("prompt = %+v", result)
 	}
