@@ -98,6 +98,8 @@ type Protocol struct {
 	DirectoryScopedMCP bool
 	// ClassifyText classifies one complete native text chunk for the running version.
 	ClassifyText func(version, text string) TextClass
+	// ClassifyKeyedText overrides ClassifyText where numbered messages require native framing.
+	ClassifyKeyedText func(version, text string) TextClass
 	// Private decodes known reverse method data without performing I/O.
 	Private PrivateProtocol
 	// Catalog describes a provider-specific read-only directory request.
@@ -194,6 +196,10 @@ const (
 	TextProviderFailure
 	// TextProviderRefusal is a terminal rejection even when details follow.
 	TextProviderRefusal
+	// TextProviderQuota is a provisional model or account quota notice.
+	TextProviderQuota
+	// TextProviderNetwork is a provisional transport failure notice.
+	TextProviderNetwork
 )
 
 // RestoreRecovery describes the safe next step after a recognized peer refusal.

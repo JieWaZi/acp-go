@@ -98,6 +98,8 @@ func NewClient(ctx context.Context, options Options, host agentclient.HostCallba
 		protocol.NormalizeUsage = antigravityLiveUsage
 		protocol.ReadPromptUsage = antigravityPromptUsage
 		protocol.ClassifyText = antigravityText
+		protocol.ClassifyKeyedText = antigravityKeyedText
+		protocol.FailureKind = antigravityFailureKind
 		protocol.SilentCompaction = antigravitySilentCompaction
 		protocol.CompactCommand = func(string) bool { return true }
 		protocol.StaleCompactionUsage = true
@@ -172,7 +174,9 @@ func NewClient(ctx context.Context, options Options, host agentclient.HostCallba
 		protocol.SessionMissing = func(err *acp.RequestError, id acp.SessionId) bool {
 			return exactResourceSessionMissing(err, id) || err.Code == -32602 && err.Message == "Session not found: "+string(id)
 		}
+		protocol.NormalizeTool = normalizeGeminiTool
 		protocol.ReadPromptUsage = geminiNativePromptUsage
+		protocol.FailureKind = geminiFailureKind
 		if policy == "auto" {
 			return nil, errors.New("Gemini has no native automatic risk review mode")
 		}
@@ -183,6 +187,7 @@ func NewClient(ctx context.Context, options Options, host agentclient.HostCallba
 		}
 	case Grok:
 		protocol.NormalizeTool = normalizeGrokTool
+		protocol.FailureKind = grokFailureKind
 		protocol.Context = grokContext{}
 		protocol.StaleCompactionUsage = true
 		protocol.ReadNativeVersion = func(response acp.InitializeResponse) string {

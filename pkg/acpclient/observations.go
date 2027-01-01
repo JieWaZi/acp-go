@@ -337,25 +337,57 @@ func (c *Client) publishOpeningLocked(p *opening) {
 	}
 }
 
-func (c *Client) foldTurnUpdateLocked(t *turn, update receivedUpdate) {
-	u := update.note.Update
-	if classify := c.opts.Protocol.ClassifyText; classify != nil && u.AgentMessageChunk != nil && u.AgentMessageChunk.Content.Text != nil {
-		switch class := classify(c.version, u.AgentMessageChunk.Content.Text.Text); class {
+// consumeNotice recognizes provider-only reply chunks without retaining their
+// potentially sensitive text. A later model output can supersede a retryable
+// notice. Updates to earlier tools and usage are not evidence of a retry.
+func (c *Client) consumeNotice(t *turn, u *acp.SessionUpdate) bool {
+	profile := &c.opts.Protocol
+	chunk := u.AgentMessageChunk
+	if chunk != nil && chunk.Content.Text != nil {
+		classify := profile.ClassifyText
+		if chunk.MessageId != nil && *chunk.MessageId != "" && profile.ClassifyKeyedText != nil {
+			classify = profile.ClassifyKeyedText
+		}
+		text := chunk.Content.Text.Text
+		class := classify(c.version, text)
+		switch class {
 		case TextNoise:
-			return
-		case TextProviderFailure, TextProviderRefusal:
-			if t.providerFailure != TextProviderRefusal {
-				t.providerFailure = class
-			}
-			return
-		case TextAnswer:
-			if t.providerFailure == TextProviderFailure && strings.TrimSpace(u.AgentMessageChunk.Content.Text.Text) != "" {
-				t.providerFailure = TextAnswer
-			}
+			return true
 		case TextAuthenticationLost:
 			t.authLost = true
-			return
+			return true
+		case TextProviderRefusal:
+			t.providerFailure = class
+			return true
+		case TextProviderFailure, TextProviderQuota, TextProviderNetwork:
+			if !t.replyLineOpen || strings.HasPrefix(text, "\n") || strings.HasPrefix(text, "\r\n") || strings.HasSuffix(text, "\n") {
+				if t.providerFailure != TextProviderRefusal {
+					t.providerFailure = class
+				}
+				return true
+			}
 		}
+		if text != "" {
+			t.replyLineOpen = !strings.HasSuffix(text, "\n")
+		}
+	} else if u.ToolCall != nil || u.ToolCallUpdate != nil || u.AgentThoughtChunk != nil || u.UsageUpdate != nil || u.Plan != nil || u.UserMessageChunk != nil {
+		t.replyLineOpen = false
+	}
+	if t.providerFailure != TextAnswer && t.providerFailure != TextProviderRefusal {
+		thought := u.AgentThoughtChunk
+		if u.ToolCall != nil || u.Plan != nil ||
+			chunk != nil && (chunk.Content.Text == nil || strings.TrimSpace(chunk.Content.Text.Text) != "") ||
+			thought != nil && (thought.Content.Text == nil || strings.TrimSpace(thought.Content.Text.Text) != "") {
+			t.providerFailure = TextAnswer
+		}
+	}
+	return false
+}
+
+func (c *Client) foldTurnUpdateLocked(t *turn, update receivedUpdate) {
+	u := update.note.Update
+	if c.opts.Protocol.ClassifyText != nil && c.consumeNotice(t, &u) {
+		return
 	}
 	if u.ToolCall != nil && !rememberTool(t, u.ToolCall.ToolCallId) ||
 		u.ToolCallUpdate != nil && !rememberTool(t, u.ToolCallUpdate.ToolCallId) {

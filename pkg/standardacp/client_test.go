@@ -175,6 +175,61 @@ func TestGemini065PromptUsageAttributesOnlyMatchingSingleModel(t *testing.T) {
 	}
 }
 
+func TestProfileErrorReceipts(t *testing.T) {
+	for _, tc := range []struct {
+		// name describes the native refusal or the lookalike.
+		name string
+		// provider determines the dialect that owns the error.
+		provider standardacp.Provider
+		// frame is the error object of a failed prompt.
+		frame string
+		// kind is the classification passed to the host.
+		kind string
+	}{
+		{"Gemini sign-in", standardacp.Gemini, `{"code":401,"message":"Unauthorized"}`, "authentication_failed"},
+		{"Gemini throttled", standardacp.Gemini, `{"code":429,"message":"Too Many Requests"}`, "rate_limit"},
+		{"Gemini other denial", standardacp.Gemini, `{"code":403,"message":"Permission denied"}`, ""},
+		{"Grok limited", standardacp.Grok, `{"code":-32003,"message":"Rate limited"}`, "rate_limit"},
+		{"Grok allowance", standardacp.Grok, `{"code":-32003,"message":"Request failed","data":{"message":"subscription:free-usage-exhausted","credential":"private-details"}}`, "quota_exhausted"},
+		{"Grok balance", standardacp.Grok, `{"code":-32603,"message":"Request failed (402): Grok Build usage balance exhausted"}`, "quota_exhausted"},
+		{"Grok balance status", standardacp.Grok, `{"code":-32603,"message":"Request failed","data":{"http_status":402,"message":"usage balance exhausted","credential":"private-details"}}`, "quota_exhausted"},
+		{"Grok contradictory status", standardacp.Grok, `{"code":-32603,"message":"Request failed (402): Grok Build usage balance exhausted","data":{"http_status":500}}`, ""},
+		{"Grok unverified balance", standardacp.Grok, `{"code":-32603,"message":"Grok Build usage balance exhausted"}`, ""},
+		{"Antigravity cloud quota", standardacp.Antigravity, `{"code":-32603,"message":"Internal error","data":{"details":"Cloud Code Assist API error (429): {\"error\":{\"status\":\"RESOURCE_EXHAUSTED\"}}","credential":"private-details"}}`, "quota_exhausted"},
+		{"Antigravity disk", standardacp.Antigravity, `{"code":-32603,"message":"disc quota exceeded"}`, ""},
+		{"isolated code", standardacp.Gemini, `{"code":-32003,"message":"subscription:free-usage-exhausted"}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("STANDARD_ACP_PEER_ERROR", tc.frame)
+			cwd := t.TempDir()
+			client, ctx := newFixtureClient(t, tc.provider, cwd, agentclient.HostCallbacks{})
+			if _, err := client.Initialize(ctx, acp.InitializeRequest{ProtocolVersion: 1}); err != nil {
+				t.Fatal(err)
+			}
+			session, err := client.NewSession(ctx, acp.NewSessionRequest{Cwd: cwd})
+			if err != nil {
+				t.Fatal(err)
+			}
+			run := reserve(t, ctx, client, session.SessionId, "native-rejection")()
+			failure := run.Receipt.OperationError
+			if run.Outcome != nil {
+				failure = errors.Join(failure, run.Outcome.OperationError, run.Outcome.NativeFailure)
+				if run.Outcome.Turn.Status == acpmeta.NativeTurnCompleted {
+					t.Fatal("rejected request completed")
+				}
+			}
+			var native *acp.RequestError
+			if !errors.As(failure, &native) {
+				t.Fatalf("missing native error: %v", failure)
+			}
+			fields, _ := native.Data.(map[string]any)
+			if kind, _ := fields["classification"].(string); kind != tc.kind || fields["credential"] != nil || strings.Contains(native.Error(), "private-details") {
+				t.Errorf("classification %q, want %q", kind, tc.kind)
+			}
+		})
+	}
+}
+
 func TestOpenCodePromptFailureKeepsSafeClassification(t *testing.T) {
 	for _, scenario := range []struct {
 		// name selects the native refusal emitted by the fixture.
@@ -877,6 +932,90 @@ func replayNotifications(t *testing.T, provider standardacp.Provider, updates st
 	return received, result.Outcome
 }
 
+func TestGeminiToolIdentityAndTitleArguments(t *testing.T) {
+	updates, _ := replayUpdates(t, standardacp.Gemini, `[
+	{"sessionUpdate":"tool_call","kind":"search","toolCallId":"google_web_search__id1","title":"Searching the web for: \"news\"","status":"in_progress","content":[]},
+	{"sessionUpdate":"tool_call_update","kind":"search","toolCallId":"google_web_search__id1","title":"Searching the web for: \"news\"","status":"completed","content":[{"type":"content","content":{"type":"text","text":"Search results for \"news\" returned."}}]},
+	{"sessionUpdate":"tool_call","kind":"search","toolCallId":"grep_search__id2","title":"'beta' within src"},
+	{"sessionUpdate":"tool_call","kind":"search","toolCallId":"glob__id3","title":"'*.go'"},
+	{"sessionUpdate":"tool_call","kind":"execute","toolCallId":"run_shell_command__id4","title":"go test ./pkg"},
+	{"sessionUpdate":"tool_call","kind":"fetch","toolCallId":"web_fetch__id5","title":"Processing URLs and instructions from prompt: \"Read https://example.org/\""},
+	{"sessionUpdate":"tool_call","kind":"search","toolCallId":"google_web_search__id6","title":"Searching the web for: \"label\"","rawInput":{"query":"authoritative"}},
+	{"sessionUpdate":"tool_call","kind":"search","toolCallId":"mcp__google_web_search__x","title":"Searching the web for: \"other\""},
+	{"sessionUpdate":"tool_call","kind":"other","toolCallId":"google_web_search__id7","title":"Searching the web for: \"other\""},
+	{"sessionUpdate":"tool_call","kind":"search","toolCallId":"google_web_search__id8","title":"Custom display title"},
+	{"sessionUpdate":"tool_call","kind":"fetch","toolCallId":"web_fetch__id9","title":"Processing URLs and instructions from prompt: \"Read https://example.org/...\""},
+	{"sessionUpdate":"tool_call","kind":"search","toolCallId":"list_directory__id10","title":"src"},
+	{"sessionUpdate":"tool_call","kind":"search","toolCallId":"list_directory__id11","title":"src/.../pkg"},
+	{"sessionUpdate":"tool_call_update","kind":"search","toolCallId":"google_web_search__id6","title":"Searching the web for: \"label\"","status":"completed"},
+	{"sessionUpdate":"tool_call","kind":"search","toolCallId":"grep_search__id12","title":"'don\\'t' within src"},
+	{"sessionUpdate":"tool_call","kind":"search","toolCallId":"google_web_search__id13","title":"Searching the web for: \"nested\"","_meta":{"is_mcp_tool_call":true}}
+	]`)
+	want := []struct {
+		// name is the verified builtin identity, if present.
+		name string
+		// input is a single argument recovered from a complete native title or a structured input.
+		input string
+	}{
+		{"web_search", `{"query":"news"}`}, {"web_search", "null"},
+		{"grep", `{"pattern":"beta"}`}, {"glob", `{"pattern":"*.go"}`},
+		{"command", `{"command":"go test ./pkg"}`}, {"web_fetch", `{"prompt":"Read https://example.org/"}`},
+		{"web_search", `{"query":"authoritative"}`}, {"", "null"}, {"", "null"},
+		{"web_search", "null"}, {"web_fetch", "null"}, {"list", `{"path":"src"}`},
+		{"list", "null"}, {"web_search", "null"}, {"grep", "null"}, {"", "null"},
+	}
+	i := 0
+	for _, u := range updates {
+		var fields any
+		var meta map[string]any
+		if start := u.ToolCall; start != nil {
+			meta, fields = start.Meta, start.RawInput
+		} else if end := u.ToolCallUpdate; end != nil {
+			meta, fields = end.Meta, end.RawInput
+			if end.ToolCallId == "google_web_search__id1" && (len(end.Content) != 1 || end.Content[0].Content == nil) {
+				t.Fatal("native content lost")
+			}
+		} else {
+			continue
+		}
+		got, err := json.Marshal(fields)
+		if i >= len(want) || err != nil || acpmeta.ToolName(meta) != want[i].name || string(got) != want[i].input {
+			t.Errorf("event %d: name=%q input=%s", i, acpmeta.ToolName(meta), got)
+		}
+		i++
+	}
+	if i != len(want) {
+		t.Errorf("only %d tool events", i)
+	}
+}
+
+func TestAntigravityToolAliases(t *testing.T) {
+	updates, _ := replayUpdates(t, standardacp.Antigravity, `[
+	{"sessionUpdate":"tool_call","toolCallId":"a","kind":"read","name":"view_file","title":"View","rawInput":{"AbsolutePath":"a.ts"}},
+	{"sessionUpdate":"tool_call","toolCallId":"b","kind":"search","name":"list_dir","title":"List","rawInput":{"DirectoryPath":"src"}},
+	{"sessionUpdate":"tool_call","toolCallId":"c","kind":"search","name":"grep_search","title":"Search","rawInput":{"SearchPath":"src","Query":"term"}},
+	{"sessionUpdate":"tool_call","toolCallId":"d","kind":"search","name":"find_by_name","title":"Find","rawInput":{"SearchDirectory":"src","Pattern":"*.ts"}},
+	{"sessionUpdate":"tool_call","toolCallId":"e","kind":"fetch","name":"read_url_content","title":"Fetch","rawInput":{"Url":"https://example.org/"}},
+	{"sessionUpdate":"tool_call","toolCallId":"f","kind":"edit","name":"write_to_file","title":"Write","rawInput":{"TargetFile":"b.ts","CodeContent":"a"}},
+	{"sessionUpdate":"tool_call","toolCallId":"g","kind":"edit","name":"multi_replace_file_content","title":"Edit","rawInput":{"TargetFile":"a.ts","ReplacementChunks":[]}}
+	]`)
+	var got []string
+	for _, u := range updates {
+		if call := u.ToolCall; call != nil {
+			name := acpmeta.ToolName(call.Meta)
+			got = append(got, name)
+			if name == "list" || name == "grep" || name == "glob" {
+				if fields, _ := call.RawInput.(map[string]any); fields["path"] != "src" {
+					t.Errorf("missing search scope: %v", fields)
+				}
+			}
+		}
+	}
+	if !slices.Equal(got, []string{"read_file", "list", "grep", "glob", "web_fetch", "write", "edit"}) {
+		t.Fatalf("operation names: %v", got)
+	}
+}
+
 func TestCommandStatusUsesTerminalEvidence(t *testing.T) {
 	for _, provider := range []standardacp.Provider{standardacp.OpenCode, standardacp.Grok, standardacp.Antigravity} {
 		t.Run(string(provider), func(t *testing.T) {
@@ -1267,6 +1406,10 @@ func TestStandardACPProcess(t *testing.T) {
 				if meta := os.Getenv("STANDARD_ACP_RESULT_META"); meta != "" {
 					result["_meta"] = json.RawMessage(meta)
 				}
+				break
+			}
+			if failure := os.Getenv("STANDARD_ACP_PEER_ERROR"); failure != "" {
+				response["error"] = json.RawMessage(failure)
 				break
 			}
 			if failure := os.Getenv("STANDARD_ACP_OPENCODE_ERROR"); provider == "opencode" && failure != "" {

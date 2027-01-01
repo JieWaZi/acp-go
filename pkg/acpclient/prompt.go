@@ -77,6 +77,8 @@ type turn struct {
 	associated bool
 	// providerFailure distinguishes a provisional notice from a final refusal.
 	providerFailure TextClass
+	// replyLineOpen prevents an inline example from becoming a standalone provider failure.
+	replyLineOpen bool
 	// authLost is set only by an exact native sign-in failure chunk.
 	authLost bool
 	// elicitations binds completion to its original URL request.
@@ -515,7 +517,14 @@ func (c *Client) nativeOutcomeLocked(t *turn, response *promptResponse, peer *ac
 		outcome.Turn.Status = acpmeta.NativeTurnFailed
 	}
 	if t.providerFailure != TextAnswer && response != nil && response.StopReason == acp.StopReasonEndTurn && !t.cancelled && outcome.NativeFailure == nil {
-		outcome.NativeFailure = freezeProtocolError(&acp.RequestError{Code: -32603, Message: "ACP agent reported an execution failure", Data: map[string]any{"method": acp.AgentMethodSessionPrompt}})
+		data := map[string]any{"method": acp.AgentMethodSessionPrompt}
+		switch t.providerFailure {
+		case TextProviderQuota:
+			data["classification"] = "quota_exhausted"
+		case TextProviderNetwork:
+			data["classification"] = "network_error"
+		}
+		outcome.NativeFailure = freezeProtocolError(&acp.RequestError{Code: -32603, Message: "ACP agent reported an execution failure", Data: data})
 		outcome.Turn.Status = acpmeta.NativeTurnFailed
 	}
 	if fail := c.opts.Protocol.EmptyAnswerFailure; fail != nil && response != nil &&

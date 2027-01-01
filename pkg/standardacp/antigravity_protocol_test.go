@@ -2,6 +2,8 @@ package standardacp_test
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -52,34 +54,119 @@ func TestAntigravityLiveLedgerAndCommand(t *testing.T) {
 }
 
 func TestAntigravityFailureNotice(t *testing.T) {
-	for _, recovered := range []bool{false, true} {
-		suffix := ""
-		if recovered {
-			suffix = `,{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"recovered"}}`
-		}
-		t.Setenv("STANDARD_ACP_UPDATES", `[{"sessionUpdate":"agent_message_chunk","messageId":"step-7","content":{"type":"text","text":"\n⚠ agent executor error: generating and executing: Error 400, Message: private details\n"}}`+suffix+`]`)
-		cwd := t.TempDir()
-		var text strings.Builder
-		client, ctx := newFixtureClient(t, standardacp.Antigravity, cwd, agentclient.HostCallbacks{Observe: func(_ context.Context, _ agentclient.Scope, n acp.SessionNotification) error {
-			if chunk := n.Update.AgentMessageChunk; chunk != nil {
-				text.WriteString(chunk.Content.Text.Text)
+	const executor = "\n⚠ agent executor error: generating and executing: Error 400, Message: private details\n"
+	const quota = "⚠ 5-hour third-party usage limit reached. Resets in 2h."
+	for _, tc := range []struct {
+		// name identifies this frame and its ownership.
+		name string
+		// line contains one complete ACP reply chunk.
+		line string
+		// keyed means the chunk belongs to a named agent step.
+		keyed bool
+		// recovered supplies a genuine later answer after the notice.
+		recovered bool
+		// kind is a safe public failure classification when known.
+		kind string
+	}{
+		{"executor", executor, true, false, ""},
+		{"recovered executor", executor, true, true, ""},
+		{"quota", quota, false, false, "quota_exhausted"},
+		{"framed quota", "\r\n" + quota + "\r\n", true, false, "quota_exhausted"},
+		{"recovered quota", "\n" + quota + "\n", true, true, ""},
+		{"quota through executor", "\n⚠ agent executor error: Error 429, Status: RESOURCE_EXHAUSTED\n", true, false, "quota_exhausted"},
+		{"verification", "\n⚠ Verification Required\n", true, false, ""},
+		{"transport", "\n⚠ There was a network issue connecting to the server, please try again.\n", true, false, "network_error"},
+		{"cloud", "\n⚠ PERMISSION_DENIED (code 403): private details\n", true, false, ""},
+		{"request", "\n⚠ request failed (code 500): private details\n", true, false, ""},
+		{"disk", "\n⚠ agent executor error: disk quota exceeded\n", true, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := func(text string) map[string]any {
+				return map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": text}}
 			}
-			return nil
-		}})
-		if _, err := client.Initialize(ctx, acp.InitializeRequest{ProtocolVersion: 1}); err != nil {
-			t.Fatal(err)
-		}
-		s, err := client.NewSession(ctx, acp.NewSessionRequest{Cwd: cwd})
-		if err != nil {
-			t.Fatal(err)
-		}
-		out := reserve(t, ctx, client, s.SessionId, "test")().Outcome
-		if recovered {
-			if out == nil || out.NativeFailure != nil || text.String() != "recovered" {
-				t.Errorf("recovery: %+v %q", out, text.String())
+			events := []map[string]any{msg(tc.line)}
+			if tc.keyed {
+				events[0]["messageId"] = "step-7"
 			}
-		} else if out == nil || out.Turn.Status != acpmeta.NativeTurnFailed || out.NativeFailure == nil || strings.Contains(out.NativeFailure.Error(), "private details") || text.Len() != 0 {
-			t.Errorf("failure: %+v %q", out, text.String())
+			events = append(events,
+				map[string]any{"sessionUpdate": "usage_update", "used": 77, "size": 512000},
+				map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "earlier", "status": "completed"},
+			)
+			if tc.recovered {
+				events = append(events, msg("recovered"))
+			}
+			raw, err := json.Marshal(events)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("STANDARD_ACP_UPDATES", string(raw))
+			cwd := t.TempDir()
+			var text strings.Builder
+			client, ctx := newFixtureClient(t, standardacp.Antigravity, cwd, agentclient.HostCallbacks{Observe: func(_ context.Context, _ agentclient.Scope, n acp.SessionNotification) error {
+				if chunk := n.Update.AgentMessageChunk; chunk != nil {
+					text.WriteString(chunk.Content.Text.Text)
+				}
+				return nil
+			}})
+			if _, err := client.Initialize(ctx, acp.InitializeRequest{ProtocolVersion: 1}); err != nil {
+				t.Fatal(err)
+			}
+			s, err := client.NewSession(ctx, acp.NewSessionRequest{Cwd: cwd})
+			if err != nil {
+				t.Fatal(err)
+			}
+			out := reserve(t, ctx, client, s.SessionId, "test")().Outcome
+			if tc.recovered {
+				if out == nil || out.NativeFailure != nil || text.String() != "recovered" {
+					t.Errorf("recovery: %+v %q", out, text.String())
+				}
+			} else if out == nil || out.Turn.Status != acpmeta.NativeTurnFailed || out.NativeFailure == nil || strings.Contains(out.NativeFailure.Error(), "private details") || text.Len() != 0 {
+				t.Errorf("failure: %+v %q", out, text.String())
+			} else {
+				var native *acp.RequestError
+				if !errors.As(out.NativeFailure, &native) {
+					t.Fatalf("missing native failure: %v", out.NativeFailure)
+				}
+				fields, _ := native.Data.(map[string]any)
+				if got, _ := fields["classification"].(string); got != tc.kind {
+					t.Errorf("classification %q, want %q", got, tc.kind)
+				}
+			}
+		})
+	}
+}
+
+func TestAntigravityRetryAfterProvisionalNotice(t *testing.T) {
+	for _, next := range []string{
+		`{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"trying another tool"}}`,
+		`{"sessionUpdate":"tool_call","toolCallId":"retry","kind":"read","title":"Read","status":"completed"}`,
+		`{"sessionUpdate":"plan","entries":[{"content":"plan","status":"pending","priority":"medium"}]}`,
+	} {
+		_, out := replayUpdates(t, standardacp.Antigravity, `[{"sessionUpdate":"agent_message_chunk","messageId":"step-1","content":{"type":"text","text":"\n⚠ agent executor error: failed\n"}},`+next+`]`)
+		if out.Turn.Status != acpmeta.NativeTurnCompleted {
+			t.Fatalf("real model output should clear provisional notice: %v", out)
 		}
+	}
+}
+
+func TestAntigravityQuotedNoticesRemainAnswers(t *testing.T) {
+	const frame = `[{"sessionUpdate":"agent_message_chunk","messageId":"step-4","content":{"type":"text","text":"⚠ Individual quota reached."}},
+	{"sessionUpdate":"agent_message_chunk","messageId":"step-5","content":{"type":"text","text":"⚠ agent executor error: sample"}},
+	{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"⚠ Your app got RESOURCE_EXHAUSTED; retry in 1m."}},
+	{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"⚠ Weekly quota reached.\nQuoted message."}},
+	{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Individual quota reached."}},
+	{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Example notice: "}},
+	{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"⚠ Individual quota reached."}},
+	{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n⚠ limit reached.\n"}},
+	{"sessionUpdate":"agent_message_chunk","messageId":"step-8","content":{"type":"text","text":"\n⚠agent executor error: example\n"}}]`
+	updates, _ := replayUpdates(t, standardacp.Antigravity, frame)
+	count := 0
+	for _, u := range updates {
+		if u.AgentMessageChunk != nil {
+			count++
+		}
+	}
+	if count != 9 {
+		t.Fatalf("kept %d of 9 answer chunks", count)
 	}
 }

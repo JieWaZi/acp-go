@@ -1,8 +1,9 @@
 package standardacp
 
 import (
-	acp "github.com/JieWaZi/acp-go-sdk"
 	"slices"
+
+	acp "github.com/JieWaZi/acp-go-sdk"
 )
 
 // The ACP delivery copy belongs to the observer. Move known aliases in that
@@ -25,7 +26,7 @@ func normalizeAntigravityTool(update *acp.SessionUpdate) {
 		agyField(args, "url", "Url")
 		agyField(args, "query", "Query")
 		agyField(args, "pattern", "Pattern")
-		agyField(args, "directory", "SearchDirectory", "DirectoryPath")
+		agyField(args, "path", "SearchPath", "SearchDirectory", "DirectoryPath")
 		agyField(args, "edits", "Edits", "ReplacementChunks")
 		// Permission tools also carry Target. Only pair it with a replacement.
 		if _, replacing := args["Replacement"]; replacing {
