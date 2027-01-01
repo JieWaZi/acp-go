@@ -340,15 +340,17 @@ func (c *Client) publishOpeningLocked(p *opening) {
 func (c *Client) foldTurnUpdateLocked(t *turn, update receivedUpdate) {
 	u := update.note.Update
 	if classify := c.opts.Protocol.ClassifyText; classify != nil && u.AgentMessageChunk != nil && u.AgentMessageChunk.Content.Text != nil {
-		switch classify(c.version, u.AgentMessageChunk.Content.Text.Text) {
+		switch class := classify(c.version, u.AgentMessageChunk.Content.Text.Text); class {
 		case TextNoise:
 			return
-		case TextProviderFailure:
-			t.providerFailure = true
+		case TextProviderFailure, TextProviderRefusal:
+			if t.providerFailure != TextProviderRefusal {
+				t.providerFailure = class
+			}
 			return
 		case TextAnswer:
-			if t.providerFailure && strings.TrimSpace(u.AgentMessageChunk.Content.Text.Text) != "" {
-				t.providerFailure = false
+			if t.providerFailure == TextProviderFailure && strings.TrimSpace(u.AgentMessageChunk.Content.Text.Text) != "" {
+				t.providerFailure = TextAnswer
 			}
 		case TextAuthenticationLost:
 			t.authLost = true

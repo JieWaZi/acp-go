@@ -17,6 +17,8 @@ import (
 )
 
 type nativeCounters struct {
+	// Reasoning is Pi's optional subset of output, never additional consumption.
+	Reasoning *int64 `json:"reasoning"`
 	// Input counts uncached input tokens from one assistant response.
 	Input *int64 `json:"input"`
 	// Output counts native output tokens from that response.
@@ -64,6 +66,8 @@ func (s tokenSubtotal) partial(messages int) bool {
 type tokenTotals struct {
 	// input accumulates uncached input.
 	input tokenSubtotal
+	// reasoning accumulates the optional reasoning portion of native output.
+	reasoning tokenSubtotal
 	// output accumulates native output.
 	output tokenSubtotal
 	// cacheRead accumulates input read from cache.
@@ -81,13 +85,16 @@ func (t *tokenTotals) add(counters *nativeCounters) {
 	}
 	t.input.add(counters.Input)
 	t.output.add(counters.Output)
+	if counters.Reasoning != nil && counters.Output != nil && *counters.Reasoning <= *counters.Output {
+		t.reasoning.add(counters.Reasoning)
+	}
 	t.cacheRead.add(counters.CacheRead)
 	t.cacheWrite.add(counters.CacheWrite)
 }
 
 func (t tokenTotals) tokens() acpmeta.ModelUsage {
 	return acpmeta.ModelUsage{
-		InputTokens: t.input.total(), OutputTokens: t.output.total(),
+		InputTokens: t.input.total(), OutputTokens: t.output.total(), ReasoningTokens: t.reasoning.total(),
 		CacheReadTokens: t.cacheRead.total(), CacheWriteTokens: t.cacheWrite.total(),
 	}
 }
@@ -121,10 +128,20 @@ type nativeResult struct {
 	Content json.RawMessage `json:"content"`
 	// Details is inspected only for the edit tool's unified patch.
 	Details json.RawMessage `json:"details"`
+	// Usage is decoded only for compaction. Tool results can have unrelated usage fields.
+	Usage json.RawMessage `json:"usage"`
 	// Before is the number of tokens before compaction.
 	Before json.RawMessage `json:"tokensBefore"`
 	// After is Pi's estimate computed over the compacted messages.
 	After json.RawMessage `json:"estimatedTokensAfter"`
+}
+
+func (r *nativeResult) compactionUsage() *nativeCounters {
+	var counters *nativeCounters
+	if len(r.Usage) == 0 || json.Unmarshal(r.Usage, &counters) != nil {
+		return nil
+	}
+	return counters
 }
 
 func (r *nativeResult) compaction() *acpmeta.ContextCompaction {
@@ -208,6 +225,8 @@ type turnEvents struct {
 	extensionError error
 	// compacting correlates one start/end pair across automatic retries.
 	compacting string
+	// compacted includes summary requests whose usage is separate from assistant messages.
+	compacted bool
 	// counters aggregates measured components over the invocation.
 	counters tokenTotals
 	// modelCounters partitions the same counters by native model.
@@ -336,6 +355,10 @@ func (e *turnEvents) endCompaction(event nativeEvent, size int) {
 		boundary.Status = acpmeta.CompactionFailed
 	case event.Result != nil:
 		boundary = *event.Result.compaction()
+		// Pi can summarize with a different model. Do not assign its cost
+		// to the most recent assistant or count its output as context.
+		e.compacted = true
+		e.recordUsage(nativeMessage{Usage: event.Result.compactionUsage()})
 		// The last model message predates compaction. Only a fresh request
 		// or get_session_stats may replace the new estimate.
 		usage := &e.outcome.ContextUsage
@@ -628,18 +651,29 @@ func (e *turnEvents) recordUsage(msg nativeMessage) {
 	e.modelCounters[key] = totals
 }
 
-func (e *turnEvents) usage() *acpmeta.TurnUsage {
-	totals := e.counters.tokens()
+func (t tokenTotals) usage(source, coverage string) *acpmeta.TurnUsage {
+	totals := t.tokens()
 	if totals == (acpmeta.ModelUsage{}) {
 		return nil
 	}
-	u := &acpmeta.TurnUsage{
-		InputTokens: totals.InputTokens, OutputTokens: totals.OutputTokens,
+	return &acpmeta.TurnUsage{
+		InputTokens: totals.InputTokens, OutputTokens: totals.OutputTokens, ReasoningTokens: totals.ReasoningTokens,
 		CacheReadTokens: totals.CacheReadTokens, CacheWriteTokens: totals.CacheWriteTokens,
-		Source: "pi.assistant_message.usage", Coverage: "assistant_messages",
-		Complete:     e.outcome.Turn.Status != "" && !e.counters.partial(),
-		ContextKnown: e.outcome.ContextUsage.UsedTokens != nil && e.outcome.ContextUsage.WindowTokens != nil,
+		Source: source, Coverage: coverage, Complete: !t.partial() && totals.InputTokens != nil && totals.OutputTokens != nil,
 	}
+}
+
+func (e *turnEvents) usage() *acpmeta.TurnUsage {
+	source, coverage := "pi.assistant_message.usage", "assistant_messages"
+	if e.compacted {
+		source, coverage = "pi.usage", "assistant_messages_and_compaction"
+	}
+	u := e.counters.usage(source, coverage)
+	if u == nil {
+		return nil
+	}
+	u.Complete = u.Complete && e.outcome.Turn.Status != ""
+	u.ContextKnown = e.outcome.ContextUsage.UsedTokens != nil && e.outcome.ContextUsage.WindowTokens != nil
 	if !e.attributionUnknown && len(e.modelCounters) > 0 {
 		u.Models = make(map[string]acpmeta.ModelUsage, len(e.modelCounters))
 		for model, counters := range e.modelCounters {

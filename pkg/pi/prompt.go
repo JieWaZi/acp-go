@@ -99,17 +99,10 @@ func (c *Client) ReservePrompt(ctx context.Context, r acp.PromptRequest, options
 	if s.busy || s.closing || s.rpc.err() != nil {
 		return nil, errors.New("Pi session cannot accept another prompt")
 	}
-	c.mu.Lock()
-	ledger := c.ledger[r.SessionId]
-	if c.closing || ledger == nil || len(ledger.outcomes)+ledger.producers >= 32 || c.retainedOutcomes >= 128 {
-		c.mu.Unlock()
-		return nil, errors.New("Pi session is closing or its native outcome budget is exhausted")
+	ledger, err := c.reserveOutcome(r.SessionId)
+	if err != nil {
+		return nil, err
 	}
-	ledger.producers++
-	c.retainedOutcomes++
-	retain := c.foregroundReceipts
-	signalLedger(ledger)
-	c.mu.Unlock()
 	if options.HostInvocationID == "" {
 		options.HostInvocationID = newID()
 	}
@@ -132,23 +125,41 @@ func (c *Client) ReservePrompt(ctx context.Context, r acp.PromptRequest, options
 		defer stop()
 		defer cancel(context.Canceled)
 		result := s.prompt(t, input, options, message, images)
-		c.mu.Lock()
-		ledger.producers--
-		if result.Outcome != nil && (retain || t.ctx.Err() != nil || result.Outcome.DeliveryError != nil || result.Outcome.OperationError != nil) {
-			ledger.outcomes = append(ledger.outcomes, result.Outcome.Snapshot())
-		} else {
-			c.retainedOutcomes--
-		}
-		if ledger.producers == 0 && len(ledger.outcomes) == 0 && c.sessions[r.SessionId] == nil {
-			delete(c.ledger, r.SessionId)
-		}
-		signalLedger(ledger)
-		c.mu.Unlock()
+		c.completeOutcome(r.SessionId, ledger, result.Outcome, t.ctx.Err() != nil)
 		s.mu.Lock()
 		s.turn, s.busy = nil, false
 		s.mu.Unlock()
 		return result
 	}, nil
+}
+
+// Prompts and private compactions share the bounded native receipt ledger.
+func (c *Client) reserveOutcome(id acp.SessionId) (*outcomeLedger, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ledger := c.ledger[id]
+	if c.closing || ledger == nil || len(ledger.outcomes)+ledger.producers >= 32 || c.retainedOutcomes >= 128 {
+		return nil, errors.New("Pi session is closing or its native outcome budget is exhausted")
+	}
+	ledger.producers++
+	c.retainedOutcomes++
+	signalLedger(ledger)
+	return ledger, nil
+}
+
+func (c *Client) completeOutcome(id acp.SessionId, ledger *outcomeLedger, outcome *agentclient.NativeOutcome, interrupted bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ledger.producers--
+	if outcome != nil && (c.foregroundReceipts || interrupted || outcome.DeliveryError != nil || outcome.OperationError != nil) {
+		ledger.outcomes = append(ledger.outcomes, outcome.Snapshot())
+	} else {
+		c.retainedOutcomes--
+	}
+	if ledger.producers == 0 && len(ledger.outcomes) == 0 && c.sessions[id] == nil {
+		delete(c.ledger, id)
+	}
+	signalLedger(ledger)
 }
 
 func signalLedger(l *outcomeLedger) {
@@ -514,6 +525,12 @@ func (c *Client) Compact(ctx context.Context, r acpmeta.CompactRequest) (acpmeta
 		return acpmeta.CompactResponse{}, err
 	}
 	defer end()
+	ledger, err := c.reserveOutcome(s.id)
+	if err != nil {
+		return acpmeta.CompactResponse{}, err
+	}
+	var outcome *agentclient.NativeOutcome
+	defer func() { c.completeOutcome(s.id, ledger, outcome, ctx.Err() != nil) }()
 	var raw *nativeResult
 	sent, err := s.rpc.request(ctx, s.rpc.nextID(), "compact", nil, &raw, nil)
 	if err != nil {
@@ -523,5 +540,13 @@ func (c *Client) Compact(ctx context.Context, r acpmeta.CompactRequest) (acpmeta
 		}
 		return acpmeta.CompactResponse{}, err
 	}
-	return acpmeta.CompactResponse{Status: acpmeta.NativeTurnCompleted, Compaction: raw.compaction()}, nil
+	if raw == nil {
+		return acpmeta.CompactResponse{}, errors.New("Pi did not return a compaction result")
+	}
+	var totals tokenTotals
+	totals.add(raw.compactionUsage())
+	turn := acpmeta.NativeTurn{InvocationID: newID(), Origin: acpmeta.NativeTurnOriginHost,
+		Status: acpmeta.NativeTurnCompleted, Usage: totals.usage("pi.compaction.usage", "compaction")}
+	outcome = &agentclient.NativeOutcome{Turn: turn, Compaction: raw.compaction()}
+	return acpmeta.CompactResponse{Status: turn.Status, Compaction: outcome.Compaction, Meta: acpmeta.WithNativeTurn(nil, turn)}, nil
 }

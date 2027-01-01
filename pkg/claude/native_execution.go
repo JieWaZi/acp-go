@@ -65,7 +65,9 @@ func (s *session) fenceLegacyOpeningLocked() {
 
 func (s *session) confirmLegacyOpeningLocked(inv *invocation) {
 	input := inv.opening.candidate
-	if input == nil || !input.legacyEchoed || s.sent[input.identity.InputID] != input ||
+	// A legacy /compact replays the generated command output, not the
+	// submitted UUID. Only a root manual boundary can identify that command.
+	if input == nil || (!input.legacyEchoed && inv.manualCompact != input) || s.sent[input.identity.InputID] != input ||
 		s.nativeQueued > 0 || s.background > 0 {
 		return
 	}
@@ -303,6 +305,10 @@ func (s *session) observeCompactionLocked(m *protocol.SystemMessage) {
 		}
 		note := boundary.Notification(s.id)
 		s.sendTurnLocked(inv, note.Update, note.Meta)
+		return
+	}
+	if s.client.usesLegacyReplay() && (m.SessionID != string(s.id) || !isUUID(m.UUID) ||
+		m.ResumeReason != "" || m.Origin != nil && m.Origin.Kind != "" && m.Origin.Kind != "human" || len(consumedIDs(m.TurnIdentity)) > 0) {
 		return
 	}
 	inv := s.observeLivenessLocked()

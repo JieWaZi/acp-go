@@ -212,6 +212,25 @@ function instance() {
  const original = instance();
  assert.equal(await original.target.processPrompt({}, {}, {}), 'native-result');
  assert.deepEqual(original.output, ['first', 'second']);
+ for (const [release, names] of [
+  ['2026.12.04-3564be9', {q:'O',m:'g',R:'x',P:'I',w:'v'}],
+  ['2026.12.15-99da7c2', {q:'_',m:'g',R:'A',P:'y',w:'v'}],
+ ]) {
+  context.release = release;
+  context.sample = fixture.replace(/\b[qmRPw]\b/g, name => names[name]);
+  context.digest = crypto.createHash('sha256').update(context.sample).digest('hex');
+  const variant = vm.runInContext('patchACPSource(sample,digest,MANIFESTS[release].site)',context);
+  assert.equal(variant.reason, '');
+  vm.runInContext(variant.code, context);
+  const current = instance();
+  assert.equal(await current.target.processPrompt({_meta: {'acp-go/cursor-usage-nonce': nonce}}, {}, {}), 'native-result');
+  assert.deepEqual(current.output, original.output);
+  assert.equal(records().length,1);
+  const report = JSON.parse(fs.readFileSync(path.join(directory,records()[0]),'utf8'));
+  assert.equal(report.model,'composer-2.5'); assert.equal(report.input_tokens,51);
+  assert.equal(report.output_tokens,10); assert.equal(report.cache_read_tokens,40);
+  clear();
+ }
  vm.runInContext(patched, context);
  const modified = instance();
  assert.equal(await modified.target.processPrompt({_meta: {'acp-go/cursor-usage-nonce': nonce}}, {}, {}), 'native-result');
@@ -274,12 +293,11 @@ func TestCursorUsagePreloadKnownArtifactsDryCompile(t *testing.T) {
 		t.Skip("home directory is unavailable")
 	}
 	found := false
-	for _, version := range []string{"2026.10.22-27dcf5f", "2026.11.05-86047df"} {
+	for version, chunk := range map[string]string{
+		"2026.10.22-27dcf5f": "7096.index.js", "2026.11.05-86047df": "9673.index.js",
+		"2026.12.04-3564be9": "4650.index.js", "2026.12.15-99da7c2": "6661.index.js",
+	} {
 		artifact := filepath.Join(home, ".local", "share", "cursor-agent", "versions", version)
-		chunk := "7096.index.js"
-		if version == "2026.11.05-86047df" {
-			chunk = "9673.index.js"
-		}
 		if _, err := os.Stat(filepath.Join(artifact, chunk)); err != nil {
 			continue
 		}

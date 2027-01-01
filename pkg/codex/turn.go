@@ -370,6 +370,16 @@ func (c *Client) bindTurnLocked(t *turn, id string) {
 		t.updates <- observation{turnReady: true}
 	}
 	early := t.early
+	if t.session.resumeUsagePending {
+		t.session.resumeUsagePending = false
+		// The resume snapshot can cross our write. Wait for the actual turn
+		// ID before reclassifying a lone, otherwise unscoped usage update.
+		if prior := t.earlyTurns[t.earlyUsageID]; prior != nil && t.earlyUsageID != id &&
+			!t.earlyUsageClosed && len(early) == 0 && len(t.earlyTurns) == 1 &&
+			t.session.restoreUsageLocked(prior.usage.previous) {
+			t.earlyUsageID = ""
+		}
+	}
 	candidate := t.earlyTurns[id]
 	if candidate != nil {
 		if t.earlyUsageID == "" && t.session.usageCheckpoint == t.previous && candidate.usage.previous != nil && candidate.usage.previous.resetPending {
@@ -834,6 +844,7 @@ func (c *Client) startAutonomousLocked(s *session, event turnEvent) *turn {
 		}
 		s.draining[previous] = struct{}{}
 	}
+	s.resumeUsagePending = false
 	t.autonomous = true
 	t.model = value(s.settings.Observed.Model)
 	t.request.Model = nil

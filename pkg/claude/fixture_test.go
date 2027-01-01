@@ -486,6 +486,37 @@ func (f *fixture) user(frame fixtureFrame) {
 			{"type":"tool_result","tool_use_id":"grep","content":"grep error","is_error":true}
 		]}`), "tool_use_result": "ambiguous"})
 		f.result(frame.UUID, "done", "completed")
+	case "legacy-echo-compact", "legacy-echo-compact-auto", "legacy-echo-compact-child", "legacy-echo-compact-background", "legacy-echo-compact-recovery", "legacy-echo-compact-failed":
+		f.emit(map[string]any{"type": "system", "subtype": "status", "status": "compacting"})
+		f.emit(map[string]any{"type": "system", "subtype": "status", "compact_result": "success"})
+		metadata := map[string]any{"trigger": "manual", "pre_tokens": 1451, "post_tokens": 259}
+		boundary := map[string]any{"type": "system", "subtype": "compact_boundary", "uuid": "ea77ec60-3892-4d26-bd04-9389ab918485", "compact_metadata": metadata}
+		result := map[string]any{"type": "result", "subtype": "success", "uuid": "8b92dff9-b40b-4a5f-844f-00ccc59edeaa", "num_turns": 0, "result": ""}
+		if f.source != "" {
+			// Legacy control results zero the main-loop usage, but the model
+			// report measures this process's summarization request.
+			result["usage"] = map[string]any{"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+			result["modelUsage"] = map[string]any{f.model: map[string]any{"inputTokens": 1000, "outputTokens": 101,
+				"cacheReadInputTokens": 250, "cacheCreationInputTokens": 100}}
+		}
+		switch f.mode {
+		case "legacy-echo-compact-auto":
+			metadata["trigger"] = "auto"
+		case "legacy-echo-compact-child":
+			boundary["parent_tool_use_id"] = "child"
+		case "legacy-echo-compact-background":
+			f.emit(map[string]any{"type": "system", "subtype": "background_tasks_changed", "tasks": []any{map[string]any{"task_id": "competing-task"}}})
+			f.emit(map[string]any{"type": "system", "subtype": "background_tasks_changed", "tasks": []any{}})
+		case "legacy-echo-compact-recovery":
+			result["resume_reason"] = "interrupted_turn"
+		case "legacy-echo-compact-failed":
+			boundary["compact_result"] = "failed"
+		}
+		f.emit(boundary)
+		// 2.1.159 replays a generated local command result with its own UUID.
+		f.emit(map[string]any{"type": "user", "isReplay": true, "uuid": "56e7e3a3-4880-4086-9fb7-8c98f21079ee",
+			"message": map[string]any{"role": "user", "content": "<local-command-stdout>Compacted </local-command-stdout>"}})
+		f.emit(result)
 	case "legacy-echo-current", "legacy-echo-early", "legacy-echo-foreign", "legacy-echo-provider", "legacy-echo-provider-origin", "legacy-echo-background", "legacy-echo-held":
 		f.emit(map[string]any{"type": "system", "subtype": "session_state_changed", "state": "running"})
 		echoID := frame.UUID

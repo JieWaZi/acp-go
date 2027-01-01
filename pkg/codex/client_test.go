@@ -179,6 +179,9 @@ func TestAppServerFixture(t *testing.T) {
 				continue
 			}
 			ack(map[string]any{"thread": map[string]any{"id": "thread-1"}, "model": "actual-model"})
+			if mode == "resumed_compact" && call.Method == "thread/resume" {
+				emit("thread/tokenUsage/updated", fixtureUsage("thread-1", "previous-turn", 80))
+			}
 		case "thread/unsubscribe":
 			if mode == "retry_close" && turnNumber == 0 {
 				turnNumber++
@@ -428,10 +431,25 @@ func TestAppServerFixture(t *testing.T) {
 			}
 			ack(turn("inProgress"))
 		case "thread/compact/start":
+			if mode == "resumed_compact_late" {
+				emit("thread/tokenUsage/updated", fixtureUsage("thread-1", "previous-turn", 80))
+			}
 			turnNumber++
 			nativeTurn = fmt.Sprintf("turn-%d", turnNumber)
 			emit("turn/started", turn("inProgress"))
 			ack(map[string]any{})
+			if mode == "resumed_compact" || mode == "resumed_compact_late" {
+				item := map[string]any{"threadId": "thread-1", "turnId": nativeTurn, "item": map[string]any{"type": "contextCompaction", "id": "compact"}}
+				emit("item/started", item)
+				emit("thread/tokenUsage/updated", fixtureUsage("thread-1", nativeTurn, 80))
+				request := fixtureUsage("thread-1", nativeTurn, 10)["tokenUsage"].(map[string]any)["last"]
+				totals := map[string]int{"inputTokens": 90, "outputTokens": 14, "cachedInputTokens": 8, "reasoningOutputTokens": 4, "totalTokens": 104}
+				emit("thread/tokenUsage/updated", map[string]any{"threadId": "thread-1", "turnId": nativeTurn,
+					"tokenUsage": map[string]any{"last": request, "total": totals}})
+				emit("thread/tokenUsage/updated", map[string]any{"threadId": "thread-1", "turnId": nativeTurn,
+					"tokenUsage": map[string]any{"last": map[string]int{"totalTokens": 24}, "total": totals}})
+				emit("item/completed", item)
+			}
 			if mode != "compact_unconfirmed" {
 				emit("thread/compacted", map[string]any{"threadId": "thread-1", "turnId": nativeTurn})
 			}
@@ -912,6 +930,30 @@ func TestCompactRejectsUnconfirmedCompletion(t *testing.T) {
 	reply, err := c.Compact(ctx, acpmeta.CompactRequest{SessionID: string(session)})
 	if err == nil || reply.TurnID == "" || reply.Compaction != nil {
 		t.Fatalf("unconfirmed command = %+v, err=%v", reply, err)
+	}
+}
+
+func TestResumedCompactionUsesPriorContextWithoutBillingIt(t *testing.T) {
+	for _, mode := range []string{"resumed_compact", "resumed_compact_late"} {
+		t.Run(mode, func(t *testing.T) {
+			c, ctx, session, trace := newFixture(t, mode, agentclient.HostCallbacks{})
+			if _, err := c.CloseSession(ctx, acp.CloseSessionRequest{SessionId: session}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.ResumeSession(ctx, acp.ResumeSessionRequest{SessionId: session, Cwd: filepath.Dir(trace)}); err != nil {
+				t.Fatal(err)
+			}
+			r, err := c.Compact(ctx, acpmeta.CompactRequest{SessionID: string(session)})
+			if err != nil || r.Compaction == nil || r.Compaction.TokensBefore != 87 || r.Compaction.TokensAfter != 24 {
+				t.Fatalf("restored compact sizes: %+v, %v", r.Compaction, err)
+			}
+			turn, ok := acpmeta.ReadNativeTurn(r.Meta)
+			if !ok || turn.Usage == nil || !turn.Usage.Complete || turn.Usage.InputTokens == nil ||
+				*turn.Usage.InputTokens != 6 || turn.Usage.CacheReadTokens == nil || *turn.Usage.CacheReadTokens != 4 ||
+				turn.Usage.OutputTokens == nil || *turn.Usage.OutputTokens != 7 {
+				t.Fatalf("restored usage was counted in the compact request: %+v", turn.Usage)
+			}
+		})
 	}
 }
 

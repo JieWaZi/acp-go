@@ -190,7 +190,10 @@ const (
 	TextAnswer TextClass = iota
 	TextNoise
 	TextAuthenticationLost
+	// TextProviderFailure is provisional until further answer text arrives.
 	TextProviderFailure
+	// TextProviderRefusal is a terminal rejection even when details follow.
+	TextProviderRefusal
 )
 
 // RestoreRecovery describes the safe next step after a recognized peer refusal.

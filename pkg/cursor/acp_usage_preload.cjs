@@ -13,6 +13,13 @@ const ARTIFACT_DIR_KEY = 'ACP_GO_CURSOR_USAGE_ARTIFACT_DIR';
 const MAX_RUNS = 128;
 const MAX_RECORDS = 128;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+// Cursor renames local bindings between builds. Keep one call expression
+// for both execution paths and use the verified layout for each artifact.
+function runSite(binding, model, updates, tools, options) {
+  const call = `this.sharedServices.agentClient.run(t,this.agentStore.getConversationStateStructure(),e,${model}.modelDetails,${updates},this.resources,this.agentStore.getBlobStore(),c,this.agentStore,${tools},${options})`;
+  return Object.freeze({ binding, model, call, anchor: `${binding}=e=>${call}` });
+}
+const DEFAULT_SITE = runSite('q', 'm', 'R', 'P', 'w');
 const MANIFESTS = Object.freeze({
   '2026.10.22-27dcf5f': Object.freeze({
     chunk: '7096.index.js',
@@ -22,10 +29,19 @@ const MANIFESTS = Object.freeze({
     chunk: '9673.index.js',
     sha256: 'b7d4d9747f761eff7fc102d26de69152bdd34c70bc78b0cbad442cecee9463ed',
   }),
+  '2026.12.04-3564be9': Object.freeze({
+    chunk: '4650.index.js',
+    sha256: '9a80090c22f118c48e110cb7c3c7ff052d01daa9f750a5491c77bbc0b9770ca2',
+    site: runSite('O', 'g', 'x', 'I', 'v'),
+  }),
+  '2026.12.15-99da7c2': Object.freeze({
+    chunk: '6661.index.js',
+    sha256: '0a1847e70e8bf617ba9c62c3e64eb2144a15e6b3d203a5ab1335fda51dfaa7b6',
+    site: runSite('_', 'g', 'A', 'y', 'v'),
+  }),
 });
 const ENTRY = 'async processPrompt(e,t,s){';
 const UPDATE = 'sendUpdate:async(e,t)=>{this.claimTaskToolCall';
-const RUN = 'q=e=>this.sharedServices.agentClient.run(t,this.agentStore.getConversationStateStructure(),e,m.modelDetails,R,this.resources,this.agentStore.getBlobStore(),c,this.agentStore,P,w)';
 
 let eventDir = '';
 let artifactDir = '';
@@ -176,19 +192,19 @@ function prompt(sessionID, nonce) {
 }
 
 // Check compiled content against the selected on-disk artifact and require unique instrumentation anchors.
-function patchACPSource(content, expectedDigest) {
+function patchACPSource(content, expectedDigest, site = DEFAULT_SITE) {
   if (typeof content !== 'string' ||
       crypto.createHash('sha256').update(content).digest('hex') !== expectedDigest) {
     return { code: null, reason: 'artifact_digest_mismatch' };
   }
   const count = needle => content.split(needle).length - 1;
-  if (count(ENTRY) !== 1 || count(UPDATE) !== 1 || count(RUN) !== 1) {
+  if (count(ENTRY) !== 1 || count(UPDATE) !== 1 || count(site.anchor) !== 1) {
     return { code: null, reason: 'instrumentation_anchor_mismatch' };
   }
   const patched = content
         .replace(ENTRY, ENTRY + 'const __acpGoUsage=globalThis[Symbol.for("acp-go/cursor-usage-hook/v1")].prompt(this.sessionId,e?._meta?.["acp-go/cursor-usage-nonce"]);')
         .replace(UPDATE, 'sendUpdate:async(e,t)=>{if(typeof __acpGoUsage!=="undefined")__acpGoUsage.observe(t);this.claimTaskToolCall')
-        .replace(RUN, 'q=async e=>{if(typeof __acpGoUsage==="undefined")return this.sharedServices.agentClient.run(t,this.agentStore.getConversationStateStructure(),e,m.modelDetails,R,this.resources,this.agentStore.getBlobStore(),c,this.agentStore,P,w);const __acpGoUsageRun=__acpGoUsage.start(e,m.requestedModel?.modelId??m.modelDetails?.modelId);try{return await this.sharedServices.agentClient.run(t,this.agentStore.getConversationStateStructure(),e,m.modelDetails,R,this.resources,this.agentStore.getBlobStore(),c,this.agentStore,P,w)}finally{await __acpGoUsage.finish(__acpGoUsageRun,this.agentStore,t)}}');
+        .replace(site.anchor, `${site.binding}=async e=>{if(typeof __acpGoUsage==="undefined")return ${site.call};const __acpGoUsageRun=__acpGoUsage.start(e,${site.model}.requestedModel?.modelId??${site.model}.modelDetails?.modelId);try{return await ${site.call}}finally{await __acpGoUsage.finish(__acpGoUsageRun,this.agentStore,t)}}`);
   return { code: patched, reason: '' };
 }
 
@@ -216,7 +232,7 @@ try {
       const filename = path.join(artifactDir, entry.name);
       if (fs.statSync(filename).size > 32 * 1024 * 1024) continue;
       const content = fs.readFileSync(filename, 'utf8');
-      if (!content.includes(ENTRY) || !content.includes(UPDATE) || !content.includes(RUN)) continue;
+      if (!content.includes(ENTRY) || !content.includes(UPDATE) || !content.includes(DEFAULT_SITE.anchor)) continue;
       const digest = crypto.createHash('sha256').update(content).digest('hex');
       if (patchACPSource(content, digest).code !== null) matches.push({ chunk: entry.name, sha256: digest });
     }
@@ -242,7 +258,7 @@ try {
     inspected = true;
     let candidate;
     try {
-      candidate = patchACPSource(content, manifest.sha256);
+      candidate = patchACPSource(content, manifest.sha256, manifest.site);
     } catch (_) {
       health('rejected', 'instrumentation_failed');
       return Reflect.apply(originalCompile, this, args);

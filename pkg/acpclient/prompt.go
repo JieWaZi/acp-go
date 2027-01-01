@@ -75,8 +75,8 @@ type turn struct {
 	inputAccepted bool
 	// associated records an explicit turn-scoped native update.
 	associated bool
-	// providerFailure marks a provisional in-band failure without a later answer.
-	providerFailure bool
+	// providerFailure distinguishes a provisional notice from a final refusal.
+	providerFailure TextClass
 	// authLost is set only by an exact native sign-in failure chunk.
 	authLost bool
 	// elicitations binds completion to its original URL request.
@@ -440,7 +440,7 @@ func (c *Client) capturePromptResponse(t *turn, r acp.RequestReceipt[promptRespo
 	if c.turn != t || t.terminal {
 		return
 	}
-	if confirm := c.opts.Protocol.SilentCompaction; confirm != nil && t.manualCompact && !t.observedOutput && !t.providerFailure && !t.cancelled &&
+	if confirm := c.opts.Protocol.SilentCompaction; confirm != nil && t.manualCompact && !t.observedOutput && t.providerFailure == TextAnswer && !t.cancelled &&
 		len(t.compactions) == 0 && r.ResultValid && r.Result.StopReason == acp.StopReasonEndTurn && confirm(c.verifiedNativeVersion(), r.Result.Usage) {
 		c.recordCompactionLocked(t.session, acpmeta.ContextCompaction{ID: t.scope.NativeInvocationID}, 0)
 	}
@@ -514,7 +514,7 @@ func (c *Client) nativeOutcomeLocked(t *turn, response *promptResponse, peer *ac
 		outcome.NativeFailure = freezeProtocolError(c.safeSessionPeerError(peer, acp.AgentMethodSessionPrompt, t.session.id))
 		outcome.Turn.Status = acpmeta.NativeTurnFailed
 	}
-	if t.providerFailure && response != nil && response.StopReason == acp.StopReasonEndTurn && !t.cancelled && outcome.NativeFailure == nil {
+	if t.providerFailure != TextAnswer && response != nil && response.StopReason == acp.StopReasonEndTurn && !t.cancelled && outcome.NativeFailure == nil {
 		outcome.NativeFailure = freezeProtocolError(&acp.RequestError{Code: -32603, Message: "ACP agent reported an execution failure", Data: map[string]any{"method": acp.AgentMethodSessionPrompt}})
 		outcome.Turn.Status = acpmeta.NativeTurnFailed
 	}

@@ -126,11 +126,14 @@ func (c *Client) open(ctx context.Context, req openRequest) (*session, error) {
 		return nil, err
 	}
 	lifetime, end := context.WithCancel(c.ctx)
+	// 2.1.159 restarts modelUsage at process startup even on --resume.
+	// A cold /compact reports its cost there and zeros the main-loop usage.
+	unknownBaseline := req.forkSource != "" || req.resume && c.version != "2.1.159"
 	s := &session{client: c, id: req.id, launch: plan, process: process, ctx: lifetime, cancel: end,
 		changed: make(chan struct{}), closeGate: make(chan struct{}, 1),
 		deliveryDone: make(chan struct{}), sent: make(map[string]*input), used: make(map[string]struct{}),
 		terminalIDs: make(map[string]struct{}), withdrawnInputs: make(map[string]struct{}), tools: make(map[string]*toolRecord), nativeTasks: make(map[string]*taskRecord), workspaceWrites: make(map[string]*workspaceWrite),
-		interactions: make(map[string]context.CancelFunc), counters: newQueryCounters(req.resume || req.forkSource != ""),
+		interactions: make(map[string]context.CancelFunc), counters: newQueryCounters(unknownBaseline),
 	}
 	c.mu.Lock()
 	if c.closing || len(c.sessions) >= maxSessions || (len(c.ledgers) >= maxSessions && c.ledgers[req.id] == nil) {

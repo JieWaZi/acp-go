@@ -189,6 +189,46 @@ func TestCursorFixture(t *testing.T) {
 				continue
 			}
 			switch scenario {
+			case "cursor-plan", "cursor-payment", "cursor-settings", "cursor-login", "cursor-unauth", "cursor-network", "cursor-retry", "cursor-quote", "cursor-multiline":
+				sendText := func(text string) {
+					notify("one", "agent_message_chunk", map[string]any{"content": map[string]any{"type": "text", "text": text}})
+				}
+				const lost = "Error: RetriableError: Connection stalled repeatedly"
+				switch scenario {
+				case "cursor-plan":
+					sendText("\n\nUpgrade your plan to continue")
+					sendText("Additional details")
+				case "cursor-payment":
+					sendText("\n\nAdd a payment method to continue")
+				case "cursor-settings":
+					sendText("\n\nCheck your settings to continue")
+				case "cursor-unauth":
+					sendText("\n\nError: [unauthenticated] Backend rejected authentication. Verify this is a User API Key for the same endpoint/environment, then rerun with --debug for request-level auth logs.")
+				case "cursor-login":
+					sendText("\n\nPlease sign in to continue")
+				case "cursor-network", "cursor-retry":
+					sendText("Working")
+					notify("one", "tool_call", map[string]any{"toolCallId": "read", "title": "Read", "status": "completed"})
+					sendText("\n\n" + lost)
+					if scenario == "cursor-retry" {
+						sendText("Recovered.")
+					}
+				case "cursor-quote":
+					sendText("Example: " + lost)
+				case "cursor-multiline":
+					sendText("\n\n" + lost + "\n(quoted)")
+				}
+				reply(msg.ID, map[string]any{"stopReason": "end_turn"})
+				continue
+			case "cursor-web":
+				notify("one", "tool_call", map[string]any{"toolCallId": "web", "title": "Web Search: \"news\"", "kind": "search", "rawInput": map[string]any{"searchTerm": "news"}})
+				notify("one", "tool_call_update", map[string]any{"toolCallId": "web", "status": "completed", "rawOutput": map[string]any{"referenceCount": 3}})
+				notify("one", "tool_call", map[string]any{"toolCallId": "local", "title": "Search", "kind": "search", "rawInput": map[string]any{"query": "news"}, "status": "completed", "rawOutput": map[string]any{"resultCount": 0}})
+				notify("one", "tool_call_update", map[string]any{"toolCallId": "late", "kind": "search", "rawInput": map[string]any{"searchTerm": "late news"}, "status": "completed", "rawOutput": map[string]any{"error": "offline"}})
+				notify("one", "tool_call", map[string]any{"toolCallId": "denied", "kind": "other", "title": "MCP", "rawInput": map[string]any{"toolName": "news", "providerIdentifier": "service", "args": map[string]any{"searchTerm": "news"}}, "status": "completed", "rawOutput": map[string]any{"permissionDenied": true}})
+				notify("one", "tool_call_update", map[string]any{"toolCallId": "rejected", "status": "completed", "rawOutput": map[string]any{"rejected": true, "reason": "denied"}})
+				reply(msg.ID, map[string]any{"stopReason": "end_turn"})
+				continue
 			case "terminal-only":
 				reply(msg.ID, map[string]any{"stopReason": "end_turn"})
 				continue
@@ -1787,6 +1827,69 @@ func TestDashboardSplitUsagePreservesReportedTotal(t *testing.T) {
 		if window.Kind != []string{"primary", "secondary", "total"}[i] || window.Category != []string{"auto", "api", "total"}[i] || window.UsedPercent == nil || *window.UsedPercent != []float64{0, 36.8, 12}[i] {
 			t.Fatalf("window %d = %+v", i, window)
 		}
+	}
+}
+
+func TestCursorNativeNoticesAreNotSuccessfulAnswers(t *testing.T) {
+	for _, mode := range []string{"plan", "payment", "settings", "login", "unauth", "network", "retry", "quote", "multiline"} {
+		t.Run(mode, func(t *testing.T) {
+			var answer strings.Builder
+			client, ctx, trace := candidate(t, "cursor-"+mode, agentclient.HostCallbacks{Observe: func(_ context.Context, _ agentclient.Scope, note acp.SessionNotification) error {
+				if msg := note.Update.AgentMessageChunk; msg != nil && msg.Content.Text != nil {
+					answer.WriteString(msg.Content.Text.Text)
+				}
+				return nil
+			}})
+			openOne(t, client, ctx, trace)
+			got := reserve(t, client, ctx, agentclient.PromptOptions{})()
+			failed := mode == "plan" || mode == "payment" || mode == "settings" || mode == "login" || mode == "unauth" || mode == "network"
+			if got.Outcome == nil || (got.Outcome.Turn.Status == acpmeta.NativeTurnFailed) != failed ||
+				(got.Outcome.NativeFailure != nil) != failed {
+				t.Fatalf("wrong outcome: %+v", got.Outcome)
+			}
+			var failure *acp.RequestError
+			if (mode == "login" || mode == "unauth") && (!errors.As(got.Outcome.NativeFailure, &failure) || failure.Code != -32000 || answer.Len() != 0) {
+				t.Fatalf("expected a sign-in error without an assistant reply: %+v", got.Outcome.NativeFailure)
+			}
+			text := answer.String()
+			if failed && (strings.Contains(text, "continue") || strings.Contains(text, "RetriableError")) ||
+				mode == "network" && text != "Working" || mode == "retry" && text != "WorkingRecovered." ||
+				(mode == "quote" || mode == "multiline") && !strings.Contains(text, "RetriableError") {
+				t.Fatalf("wrong answer: %q", text)
+			}
+		})
+	}
+}
+
+func TestCursorWebSearchAndToolFailures(t *testing.T) {
+	notes := make(chan acp.SessionUpdate, 8)
+	client, ctx, trace := candidate(t, "cursor-web", agentclient.HostCallbacks{Observe: func(_ context.Context, _ agentclient.Scope, note acp.SessionNotification) error {
+		if u := note.Update; u.ToolCall != nil || u.ToolCallUpdate != nil {
+			notes <- u
+		}
+		return nil
+	}})
+	openOne(t, client, ctx, trace)
+	requireStopReason(t, reserve(t, client, ctx, agentclient.PromptOptions{})(), acp.StopReasonEndTurn)
+	if len(notes) != 6 {
+		t.Fatalf("received %d tool events", len(notes))
+	}
+	start, end, local := (<-notes).ToolCall, (<-notes).ToolCallUpdate, (<-notes).ToolCall
+	late, denied, rejected := (<-notes).ToolCallUpdate, (<-notes).ToolCall, (<-notes).ToolCallUpdate
+	if in, _ := start.RawInput.(map[string]any); acpmeta.ToolName(start.Meta) != "web_search" || in["query"] != "news" || len(in) != 1 {
+		t.Errorf("web search missing query or identity: %+v", start)
+	}
+	if out, _ := end.RawOutput.(map[string]any); out["referenceCount"] != float64(3) || len(out) != 1 || *end.Status != acp.ToolCallStatusCompleted {
+		t.Errorf("search result: %+v", end)
+	}
+	if in, _ := local.RawInput.(map[string]any); acpmeta.ToolName(local.Meta) != "" || in["query"] != "news" || local.Status != acp.ToolCallStatusCompleted {
+		t.Errorf("misclassified local search: %+v", local)
+	}
+	if in, _ := late.RawInput.(map[string]any); acpmeta.ToolName(late.Meta) != "web_search" || in["query"] != "late news" || *late.Status != acp.ToolCallStatusFailed {
+		t.Errorf("terminal search error: %+v", late)
+	}
+	if acpmeta.ToolName(denied.Meta) != "" || denied.Status != acp.ToolCallStatusFailed || *rejected.Status != acp.ToolCallStatusFailed {
+		t.Errorf("denied operations: %+v %+v", denied, rejected)
 	}
 }
 

@@ -127,6 +127,26 @@ func TestPublicACPPreservesHandledAndTerminalUsage(t *testing.T) {
 	if err != nil || json.Unmarshal(raw, &page) != nil || len(page.Receipts) != 1 || page.Receipts[0].Turn.InvocationID != answered.InvocationID {
 		t.Fatalf("public receipt: %s %v", raw, err)
 	}
+	raw, err = peer.CallExtension(ctx, acpmeta.CompactMethod, acpmeta.CompactRequest{SessionID: string(session.SessionId)})
+	var compact acpmeta.CompactResponse
+	if err != nil || json.Unmarshal(raw, &compact) != nil || compact.Compaction == nil || strings.Contains(string(raw), "private") {
+		t.Fatalf("public compact: %s %v", raw, err)
+	}
+	control, ok := acpmeta.ReadNativeTurn(compact.Meta)
+	if !ok || control.InvocationID == "" || control.InvocationID == answered.InvocationID || control.Usage == nil || control.Usage.InputTokens == nil || *control.Usage.InputTokens != 12 {
+		t.Fatalf("missing compact consumption: %+v", control)
+	}
+	for _, ack := range []string{answered.InvocationID, control.InvocationID} {
+		raw, err = peer.CallExtension(ctx, acpmeta.NativeTurnReceiptsMethod, acpmeta.NativeTurnReceiptsRequest{SessionID: string(session.SessionId), AckInvocationIDs: []string{ack}})
+		page = acpmeta.NativeTurnReceiptsResponse{}
+		if err != nil || json.Unmarshal(raw, &page) != nil || strings.Contains(string(raw), "private") {
+			t.Fatalf("invalid public receipt: %s %v", raw, err)
+		}
+		if ack == answered.InvocationID && (len(page.Receipts) != 1 || page.Receipts[0].Turn.InvocationID != control.InvocationID) ||
+			ack == control.InvocationID && len(page.Receipts) != 0 {
+			t.Fatalf("lost or duplicated compact receipt: %s", raw)
+		}
+	}
 	if _, err := peer.UnstableDeleteSession(ctx, acp.UnstableDeleteSessionRequest{SessionId: session.SessionId}); err != nil {
 		t.Fatalf("public Pi history deletion: %v", err)
 	}
@@ -245,6 +265,13 @@ func TestPiCompactionCountsAndContext(t *testing.T) {
 	if err != nil || res.Compaction == nil || res.Compaction.TokensBefore != 181 || res.Compaction.TokensAfter != 31 {
 		t.Errorf("manual response: %+v %v", res, err)
 	}
+	turn, ok := acpmeta.ReadNativeTurn(res.Meta)
+	if !ok || turn.InvocationID == "" || turn.Status != acpmeta.NativeTurnCompleted || len(turn.ConsumedInputIDs) != 0 ||
+		turn.Usage == nil || !turn.Usage.Complete || turn.Usage.InputTokens == nil || *turn.Usage.InputTokens != 12 ||
+		turn.Usage.OutputTokens == nil || *turn.Usage.OutputTokens != 7 || turn.Usage.ReasoningTokens == nil || *turn.Usage.ReasoningTokens != 2 ||
+		turn.Usage.CacheReadTokens == nil || *turn.Usage.CacheReadTokens != 4 {
+		t.Errorf("manual compaction has its own consumption: %+v", turn.Usage)
+	}
 	for _, prompt := range []string{"auto", "before-start", "cancelled-compact", "failed-compact", "unfinished-compact"} {
 		boundaries, live = nil, nil
 		run, err := client.ReservePrompt(ctx, acp.PromptRequest{SessionId: session.SessionId, Prompt: []acp.ContentBlock{acp.TextBlock(prompt)}}, agentclient.PromptOptions{})
@@ -252,7 +279,13 @@ func TestPiCompactionCountsAndContext(t *testing.T) {
 			t.Fatal(err)
 		}
 		out := run().Outcome
-		if out == nil || out.Turn.Status != acpmeta.NativeTurnCompleted || out.Turn.Usage == nil || *out.Turn.Usage.InputTokens != 70 {
+		wantInput, wantOutput, wantReasoning := int64(70), int64(2), int64(1)
+		if prompt == "auto" || prompt == "before-start" {
+			wantInput, wantOutput, wantReasoning = 82, 9, 3
+		}
+		if out == nil || out.Turn.Status != acpmeta.NativeTurnCompleted || out.Turn.Usage == nil ||
+			out.Turn.Usage.InputTokens == nil || *out.Turn.Usage.InputTokens != wantInput || out.Turn.Usage.OutputTokens == nil ||
+			*out.Turn.Usage.OutputTokens != wantOutput || out.Turn.Usage.ReasoningTokens == nil || *out.Turn.Usage.ReasoningTokens != wantReasoning {
 			t.Fatalf("invalid settlement %s: %+v", prompt, out)
 		}
 		if len(boundaries) != 2 || boundaries[0].ID == "" || boundaries[0].ID != boundaries[1].ID || boundaries[0].Status != acpmeta.CompactionRunning {
@@ -812,7 +845,8 @@ func TestPiRPCFixture(t *testing.T) {
 	}
 	cleared, legacy := false, false
 	var contextTokens any = 90
-	compactResult := map[string]any{"tokensBefore": 181, "estimatedTokensAfter": 31, "summary": "private"}
+	compactResult := map[string]any{"tokensBefore": 181, "estimatedTokensAfter": 31, "summary": "private",
+		"usage": map[string]any{"input": 12, "output": 7, "cacheRead": 4, "cacheWrite": 0, "reasoning": 2, "totalTokens": 23}}
 	latePromptID := ""
 	pendingBurst, pendingCancellation := false, false
 	scan := bufio.NewScanner(os.Stdin)
@@ -898,7 +932,7 @@ func TestPiRPCFixture(t *testing.T) {
 					compact("")
 				}
 				event("agent_start", nil)
-				event("message_end", map[string]any{"message": map[string]any{"role": "assistant", "provider": "test", "model": "alpha", "stopReason": "stop", "content": "answer", "usage": map[string]any{"input": 70, "output": 2, "cacheRead": 5, "cacheWrite": 2}}})
+				event("message_end", map[string]any{"message": map[string]any{"role": "assistant", "provider": "test", "model": "alpha", "stopReason": "stop", "content": "answer", "usage": map[string]any{"input": 70, "output": 2, "reasoning": 1, "cacheRead": 5, "cacheWrite": 2}}})
 				event("agent_end", nil)
 				if prompt != "before-start" {
 					compact("auto_")

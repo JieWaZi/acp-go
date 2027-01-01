@@ -602,6 +602,46 @@ func TestLegacyReplayAcknowledgesOnlyExactHostInput(t *testing.T) {
 	}
 }
 
+func TestLegacyResumedCompactionUsesProcessCounters(t *testing.T) {
+	client, dir, ctx := startClientMode(t, agentclient.HostCallbacks{}, "legacy-echo-compact", nil)
+	const sessionID = "bc58b440-3ab6-4c21-a221-fc09e71402de"
+	if _, err := client.ResumeSession(ctx, acp.ResumeSessionRequest{SessionId: sessionID, Cwd: dir}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := client.Compact(ctx, acpmeta.CompactRequest{SessionID: sessionID})
+	turn, ok := acpmeta.ReadNativeTurn(res.Meta)
+	u := turn.Usage
+	if err != nil || !ok || u == nil || !u.Complete || u.InputTokens == nil || *u.InputTokens != 1000 ||
+		u.OutputTokens == nil || *u.OutputTokens != 101 || u.CacheReadTokens == nil || *u.CacheReadTokens != 250 ||
+		u.CacheWriteTokens == nil || *u.CacheWriteTokens != 100 {
+		t.Fatalf("resumed manual compaction: usage=%+v, err=%v", u, err)
+	}
+}
+
+func TestLegacyManualCompactionWithoutInputEcho(t *testing.T) {
+	for _, suffix := range []string{"", "-auto", "-child", "-background", "-recovery", "-failed"} {
+		t.Run("compact"+suffix, func(t *testing.T) {
+			client, _, ctx := startMode(t, agentclient.HostCallbacks{}, "legacy-echo-compact"+suffix, nil)
+			res, err := client.Compact(ctx, acpmeta.CompactRequest{SessionID: string(client.id)})
+			if suffix != "" {
+				if err == nil {
+					t.Fatalf("unrelated evidence acknowledged a command: %+v", res)
+				}
+				return
+			}
+			if err != nil || res.Status != acpmeta.NativeTurnCompleted || res.Compaction == nil ||
+				res.Compaction.TokensBefore != 1451 || res.Compaction.TokensAfter != 259 {
+				t.Fatalf("manual compact: %+v, %v", res, err)
+			}
+			turn, ok := acpmeta.ReadNativeTurn(res.Meta)
+			if !ok || turn.Origin != acpmeta.NativeTurnOriginHost || len(turn.ConsumedInputIDs) != 1 ||
+				turn.ConsumedInputIDs[0] == "56e7e3a3-4880-4086-9fb7-8c98f21079ee" {
+				t.Fatalf("wrong host command identity: %+v", turn)
+			}
+		})
+	}
+}
+
 func TestLegacyReplayRejectsOverlappingHostInputsBeforeAdmission(t *testing.T) {
 	opened := make(chan agentclient.Scope, 1)
 	client, input, ctx := startMode(t, agentclient.HostCallbacks{Observe: func(_ context.Context, scope agentclient.Scope, update acp.SessionNotification) error {

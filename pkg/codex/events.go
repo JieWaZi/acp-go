@@ -106,16 +106,19 @@ func (c *Client) receiveLocked(method string, raw json.RawMessage) {
 			t = started
 		}
 	}
-	if t == nil {
-		if method == protocol.MethodThreadTokenUsageUpdated {
-			s.usageCheckpoint = nil
+	if s.resumeUsagePending && method == protocol.MethodThreadTokenUsageUpdated &&
+		(t == nil || !t.writing || c.seenTurnLocked(s.id, event.TurnID)) {
+		s.resumeUsagePending = false
+		var update tokenUsageEvent
+		if event.TurnID != "" && json.Unmarshal(raw, &update) == nil && update.Usage.Last != nil &&
+			s.restoreUsageLocked(&tokenCheckpoint{total: update.Usage.Total, used: value(update.Usage.Last.Context)}) {
+			return
 		}
-		return
 	}
-	if !t.writing || t.finishing || t.outcome.Turn.Status != "" {
+	if t == nil || !t.writing || t.finishing || t.outcome.Turn.Status != "" {
 		if method == protocol.MethodThreadTokenUsageUpdated {
 			s.usageCheckpoint = nil
-			if t.outcome.Turn.Status == "" && !t.finishing {
+			if t != nil && t.outcome.Turn.Status == "" && !t.finishing {
 				t.breakUsageContinuity()
 			}
 		}
@@ -647,6 +650,21 @@ func (t *turn) breakUsageContinuity() {
 			candidate.usage.breakUsageContinuity()
 		}
 	}
+}
+
+// Codex restates the previous turn immediately after thread/resume. Preserve
+// the starting size and cumulative floor without emitting or charging a request.
+func (s *session) restoreUsageLocked(prior *tokenCheckpoint) bool {
+	if prior == nil || prior.disputed || prior.used <= 0 || !validRequestTotals(prior.total) {
+		return false
+	}
+	s.usageCheckpoint = prior
+	if t := s.active; t != nil {
+		t.previous = prior
+		t.usageGap = false
+		t.usageHigh = prior.total.Context
+	}
+	return true
 }
 
 func (c *Client) captureUsageLocked(t *turn, snapshot tokenSnapshot) {
