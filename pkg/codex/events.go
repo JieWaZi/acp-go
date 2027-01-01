@@ -254,7 +254,20 @@ func messageMeta(id, phase string, complete bool, replacement *string) map[strin
 	return acpmeta.WithMessageInfo(meta, acpmeta.MessageInfo{Phase: phase, Complete: complete, Source: source, ReplacementText: replacement})
 }
 
+func (t *turnUsage) beginCompaction() {
+	if t.compaction != nil || t.compactionEnded {
+		return
+	}
+	used := value(t.contextUsage.UsedTokens)
+	if t.contextUsage.UsedTokens == nil && t.previous != nil && !t.previous.disputed {
+		// The first item of a turn may compact the preceding turn's context.
+		used = t.previous.used
+	}
+	t.compaction = &acpmeta.ContextCompaction{TokensBefore: used}
+}
+
 func (c *Client) compactedLocked(t *turn) {
+	t.compactionEnded = true
 	if t.compacted || t.compact {
 		return
 	}
@@ -273,9 +286,9 @@ func (c *Client) receiveItemLocked(t *turn, item protocol.ThreadItem, complete b
 	}
 	switch item.Type {
 	case "contextCompaction":
-		if !complete && t.compaction == nil {
-			t.compaction = &acpmeta.ContextCompaction{TokensBefore: value(t.contextUsage.UsedTokens)}
-		} else if complete && (value(item.Status) == "" || value(item.Status) == "completed") {
+		if !complete {
+			t.beginCompaction()
+		} else if value(item.Status) == "" || value(item.Status) == "completed" {
 			c.compactedLocked(t)
 		}
 	case "userMessage":
@@ -505,6 +518,8 @@ func (c *tokenCounters) cacheWriteCount() *int64 {
 }
 
 type tokenCheckpoint struct {
+	// used is the reported occupancy at this checkpoint, never a billing delta.
+	used int64
 	// total is the highest accepted cumulative sample for this boundary.
 	total *tokenCounters
 	// disputed means a regression left an interval requiring last-request proof.
@@ -514,6 +529,10 @@ type tokenCheckpoint struct {
 // turnUsage folds native accounting evidence without publishing or changing
 // session ownership. Unconfirmed candidates and a bound turn use this one rule.
 type turnUsage struct {
+	// compaction collects context sizes only between the start and completion.
+	compaction *acpmeta.ContextCompaction
+	// compactionEnded freezes sizes even if delivery waits for turn correlation.
+	compactionEnded bool
 	// model is the observed model, possibly superseded by reroute evidence.
 	model string
 	// rerouted means one model cannot describe all observed consumption.
@@ -553,14 +572,6 @@ func (t *turn) breakUsageContinuity() {
 }
 
 func (c *Client) captureUsageLocked(t *turn, snapshot tokenSnapshot) {
-	// A summarization request can consume tokens; only a restatement with
-	// the same cumulative count proves the resulting context occupancy.
-	if boundary := t.compaction; boundary != nil && !t.compacted && snapshot.Last != nil {
-		boundary.TokensAfter = 0
-		if t.previous != nil && snapshot.Total != nil && snapshot.Total.Context != nil && value(t.previous.total.Context) == *snapshot.Total.Context {
-			boundary.TokensAfter = value(snapshot.Last.Context)
-		}
-	}
 	previous := t.usage
 	t.turnUsage.capture(snapshot)
 	t.session.usageCheckpoint = t.previous
@@ -568,7 +579,7 @@ func (c *Client) captureUsageLocked(t *turn, snapshot tokenSnapshot) {
 }
 
 func (t *turnUsage) checkpoint(total *tokenCounters, disputed bool) {
-	t.previous = &tokenCheckpoint{total: total, disputed: disputed}
+	t.previous = &tokenCheckpoint{total: total, disputed: disputed, used: value(t.contextUsage.UsedTokens)}
 	if t.usageHigh == nil || *total.Context > *t.usageHigh {
 		t.usageHigh = total.Context
 	}
@@ -597,6 +608,14 @@ func (t *turnUsage) usageCoverage() string {
 }
 
 func (t *turnUsage) capture(snapshot tokenSnapshot) {
+	// A summarization request can consume tokens; only a restatement with
+	// the same cumulative count proves the resulting context occupancy.
+	if boundary := t.compaction; boundary != nil && !t.compactionEnded && snapshot.Last != nil {
+		boundary.TokensAfter = 0
+		if t.previous != nil && !t.previous.disputed && snapshot.Total != nil && snapshot.Total.Context != nil && value(t.previous.total.Context) == *snapshot.Total.Context {
+			boundary.TokensAfter = value(snapshot.Last.Context)
+		}
+	}
 	last, total := snapshot.Last, snapshot.Total
 	if last != nil {
 		t.contextUsage = agentclient.ContextUsage{UsedTokens: nonnegative(last.Context), WindowTokens: nonnegative(snapshot.Window)}
@@ -851,8 +870,12 @@ func (c *Client) retainEarlyLocked(t *turn, method string, raw json.RawMessage, 
 		return
 	}
 	candidate := t.earlyTurns[id]
-	switch method {
-	case protocol.MethodTurnStarted, protocol.MethodTurnCompleted, protocol.MethodThreadTokenUsageUpdated, protocol.MethodModelRerouted:
+	// Fold sizes in wire order alongside usage. Only the correlated item's
+	// normal replay publishes a notice, in order with the surrounding text.
+	boundary := event.Item.Type == "contextCompaction" && event.Item.ID != "" &&
+		(method == protocol.MethodItemStarted || method == protocol.MethodItemCompleted)
+	if boundary || method == protocol.MethodThreadCompacted || method == protocol.MethodTurnStarted ||
+		method == protocol.MethodTurnCompleted || method == protocol.MethodThreadTokenUsageUpdated || method == protocol.MethodModelRerouted {
 		if method == protocol.MethodThreadTokenUsageUpdated {
 			// A foreign cumulative sample breaks every other candidate's boundary.
 			// Completed evidence is immutable, just as it is after correlation.
@@ -888,6 +911,10 @@ func (c *Client) retainEarlyLocked(t *turn, method string, raw json.RawMessage, 
 			return
 		}
 		switch method {
+		case protocol.MethodItemStarted:
+			candidate.usage.beginCompaction()
+		case protocol.MethodItemCompleted, protocol.MethodThreadCompacted:
+			candidate.usage.compactionEnded = true
 		case protocol.MethodThreadTokenUsageUpdated:
 			var update tokenUsageEvent
 			if json.Unmarshal(raw, &update) == nil {
@@ -914,10 +941,8 @@ func (c *Client) retainEarlyLocked(t *turn, method string, raw json.RawMessage, 
 				candidate.terminal = &terminal
 			}
 		}
-	default:
-		if candidate != nil && candidate.terminal != nil {
-			return
-		}
+	} else if candidate != nil && candidate.terminal != nil {
+		return
 	}
 	// Items and deltas have a separate bounded delivery backlog. A full
 	// backlog cannot erase folded usage, reroutes or a received native status.

@@ -179,6 +179,25 @@ func TestAppServerFixture(t *testing.T) {
 		case "turn/start":
 			turnNumber++
 			nativeTurn = fmt.Sprintf("turn-%d", turnNumber)
+			if mode == "early_compaction" {
+				report := func(last, total int) {
+					emit("thread/tokenUsage/updated", map[string]any{"threadId": "thread-1", "turnId": nativeTurn,
+						"tokenUsage": map[string]any{"last": map[string]int{"totalTokens": last}, "total": map[string]int{"totalTokens": total}}})
+				}
+				if turnNumber == 1 {
+					report(900, 1000)
+				} else {
+					item := map[string]any{"threadId": "thread-1", "turnId": nativeTurn, "item": map[string]string{"id": "cmp", "type": "contextCompaction"}}
+					emit("item/started", item)
+					report(940, 1940)
+					report(120, 1940)
+					emit("item/completed", item)
+					report(150, 2090)
+				}
+				ack(turn("inProgress"))
+				emit("turn/completed", turn("completed"))
+				continue
+			}
 			if strings.HasPrefix(mode, "early_evidence_") {
 				afterACK := strings.Contains(mode, "_after_")
 				if afterACK {

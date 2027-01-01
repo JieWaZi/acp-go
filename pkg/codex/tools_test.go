@@ -140,3 +140,23 @@ func TestCodexToolLifecycleAndHistory(t *testing.T) {
 		t.Fatalf("history = %+v", history)
 	}
 }
+
+func TestCodexCompactionSizesBeforeAdmission(t *testing.T) {
+	var boundaries []acpmeta.ContextCompaction
+	c, ctx, session, _ := newFixture(t, "early_compaction", agentclient.HostCallbacks{
+		Observe: func(_ context.Context, _ agentclient.Scope, n acp.SessionNotification) error {
+			if b, ok := acpmeta.ReadContextCompaction(n); ok {
+				boundaries = append(boundaries, b)
+			}
+			return nil
+		},
+	})
+	for i := 0; i < 2; i++ {
+		if r := reserve(t, c, ctx, session, agentclient.PromptOptions{})(); r.Outcome == nil || r.Outcome.DeliveryError != nil {
+			t.Fatalf("turn %d: %+v", i, r)
+		}
+	}
+	if len(boundaries) != 1 || boundaries[0].TokensBefore != 900 || boundaries[0].TokensAfter != 120 {
+		t.Fatalf("early compaction: %+v", boundaries)
+	}
+}
