@@ -6,12 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"slices"
 	"strings"
 	"time"
 
@@ -424,80 +422,16 @@ func (c *Client) ReadAccountUsage(ctx context.Context) (acpmeta.AccountUsage, er
 	if native.RateLimits == nil {
 		return acpmeta.AccountUsage{}, errors.New("Claude could not read plan usage")
 	}
-	bucket := acpmeta.AccountUsageBucket{ID: "rate_limits", Windows: []acpmeta.AccountUsageWindow{}}
-	result.Buckets = []acpmeta.AccountUsageBucket{}
-	for _, key := range slices.Sorted(maps.Keys(native.RateLimits)) {
-		raw := native.RateLimits[key]
-		if string(raw) == "null" {
-			continue
-		}
-		switch key {
-		case "model_scoped":
-			rows := decodeOptional[[]protocol.QuotaWindow](raw)
-			if rows == nil {
-				return acpmeta.AccountUsage{}, errors.New("invalid Claude model quota")
-			}
-			result.ModelBuckets = make([]acpmeta.AccountUsageBucket, 0, len(*rows))
-			for _, row := range *rows {
-				model := acpmeta.AccountUsageBucket{Windows: []acpmeta.AccountUsageWindow{quotaWindow("seven_day", row)}}
-				if row.Name != "" {
-					model.Name = acp.Ptr(row.Name)
-				}
-				result.ModelBuckets = append(result.ModelBuckets, model)
-			}
-		case "extra_usage":
-			row := decodeOptional[protocol.ExtraUsage](raw)
-			if row == nil {
-				return acpmeta.AccountUsage{}, errors.New("invalid Claude extra usage")
-			}
-			result.Buckets = append(result.Buckets, legacyExtraUsageBucket(*row))
-		default:
-			row := decodeOptional[protocol.QuotaWindow](raw)
-			if row == nil {
-				continue
-			}
-			bucket.Windows = append(bucket.Windows, quotaWindow(key, *row))
-		}
+	if len(native.RateLimits) == 0 {
+		result.Buckets = []acpmeta.AccountUsageBucket{}
+		return result, nil
 	}
-	if len(bucket.Windows) > 0 {
-		result.Buckets = append([]acpmeta.AccountUsageBucket{bucket}, result.Buckets...)
+	usage, err := accountUsageMeters(native.RateLimits, true)
+	if err != nil {
+		return acpmeta.AccountUsage{}, err
 	}
-	return result, nil
-}
-
-// Older extra_usage responses use both a fraction and percentage for the
-// same field. Amounts in a common unit avoid misreading 0.25 as 0.25%.
-func legacyExtraUsageBucket(row protocol.ExtraUsage) acpmeta.AccountUsageBucket {
-	if utilization := spendPercentage(row.Used, row.Limit, 0); utilization != nil {
-		row.Utilization = utilization
-	}
-	return extraUsageBucket(row)
-}
-
-func extraUsageBucket(row protocol.ExtraUsage) acpmeta.AccountUsageBucket {
-	extra := acpmeta.AccountUsageBucket{ID: "extra_usage", Windows: []acpmeta.AccountUsageWindow{}, Extra: &acpmeta.AccountUsageExtra{
-		Enabled: row.Enabled, Used: row.Used, Limit: row.Limit, Currency: row.Currency,
-	}}
-	if row.Utilization != nil {
-		extra.Windows = append(extra.Windows, acpmeta.AccountUsageWindow{Kind: "extra_usage", UsedPercent: acp.Ptr(min(100, max(0, *row.Utilization)))})
-	}
-	return extra
-}
-
-func quotaWindow(kind string, row protocol.QuotaWindow) acpmeta.AccountUsageWindow {
-	value := acpmeta.AccountUsageWindow{Kind: kind, UsedPercent: row.Utilization}
-	switch {
-	case kind == "five_hour":
-		value.DurationSeconds = acp.Ptr(int64(5 * 3600))
-	case kind == "seven_day" || strings.HasPrefix(kind, "seven_day_"):
-		value.DurationSeconds = acp.Ptr(int64(7 * 24 * 3600))
-	}
-	if row.ResetAt != nil {
-		if t, err := time.Parse(time.RFC3339Nano, *row.ResetAt); err == nil {
-			value.ResetAtUnixSeconds = acp.Ptr(t.Unix())
-		}
-	}
-	return value
+	usage.PlanName = native.SubscriptionType
+	return usage, nil
 }
 
 // HandleExtensionMethod decodes the existing Claude management endpoints for ACP.

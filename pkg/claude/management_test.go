@@ -462,7 +462,7 @@ func TestCompletePluginUsesDocumentedClaudeDirectoryOption(t *testing.T) {
 }
 
 func TestClaudeUsageControlAvailability(t *testing.T) {
-	for _, mode := range []string{"unsupported-usage", "failed-usage", "inapplicable-usage"} {
+	for _, mode := range []string{"unsupported-usage", "failed-usage", "inapplicable-usage", "empty-usage", "named-usage"} {
 		t.Run(mode, func(t *testing.T) {
 			client, _, ctx := startClientMode(t, agentclient.HostCallbacks{}, mode, nil)
 			usage, err := client.ReadAccountUsage(ctx)
@@ -475,6 +475,14 @@ func TestClaudeUsageControlAvailability(t *testing.T) {
 			case "failed-usage":
 				if err == nil || errors.As(err, &request) {
 					t.Fatalf("missing usage with applicable quotas = %v", err)
+				}
+			case "empty-usage":
+				if err != nil || usage.Available == nil || !*usage.Available || usage.Buckets == nil || len(usage.Buckets) != 0 {
+					t.Fatalf("empty native meter object: %+v, %v", usage, err)
+				}
+			case "named-usage":
+				if err != nil || len(usage.Buckets) != 1 || len(usage.Buckets[0].Windows) != 1 || usage.Buckets[0].Windows[0].Kind != "named_period" {
+					t.Fatalf("named native quota: %+v, %v", usage, err)
 				}
 			case "inapplicable-usage":
 				if err != nil || usage.Available == nil || *usage.Available || usage.Buckets != nil {

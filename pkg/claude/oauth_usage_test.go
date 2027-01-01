@@ -30,6 +30,72 @@ func mockUsage(t *testing.T, transport usageTransport) {
 	t.Cleanup(func() { http.DefaultTransport = old })
 }
 
+const mixedUsageMeters = `{
+ "five_hour":{"used_percentage":0,"resets_at":1793750400000},
+ "seven_day":{"utilization":102,"resets_at":"1793750400"},
+ "model_scoped":[{"display_name":"Opus","used_percentage":23.5,"resets_at":"2026-11-04T00:00:00Z"},{"utilization":"broken"}],
+ "limits":[{"kind":"weekly_scoped","percent":9,"scope":{"model":{"display_name":"Fable"}}},{"kind":"weekly_scoped","percent":false}],
+ "seven_day_opus":{"utilization":12},
+ "fable_seven_day":{"utilization":17},
+ "spend":{"enabled":true,"limit":{"amount_minor":200},"used":{"amount_minor":50}},
+ "extra_usage":{"monthly_limit":"broken"}
+}`
+
+func TestClaudeUsageMetersAcrossControlAndOAuth(t *testing.T) {
+	for _, mode := range []string{"mixed-usage", "unsupported-usage"} {
+		t.Run(mode, func(t *testing.T) {
+			mockUsage(t, func(*http.Request) (*http.Response, error) {
+				if mode == "mixed-usage" {
+					t.Fatal("native usage unexpectedly requested OAuth")
+				}
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(mixedUsageMeters))}, nil
+			})
+			client, _, ctx := startClientMode(t, agentclient.HostCallbacks{}, mode, func(o *claude.Options) {
+				o.ReadUsageToken = func(context.Context) (string, error) { return "fixture", nil }
+			})
+			u, err := client.ReadAccountUsage(ctx)
+			if err != nil || u.PlanName == nil || *u.PlanName != "max" || len(u.Buckets) != 2 || len(u.ModelBuckets) != 2 ||
+				len(u.Buckets[0].Windows) != 2 || len(u.Buckets[1].Windows) != 1 {
+				t.Fatalf("lost or duplicated windows: %+v %v", u, err)
+			}
+			for i, w := range u.Buckets[0].Windows {
+				if w.UsedPercent == nil || *w.UsedPercent != []float64{0, 100}[i] || w.ResetAtUnixSeconds == nil || *w.ResetAtUnixSeconds != 1793750400 {
+					t.Fatalf("wrong main window: %+v", w)
+				}
+			}
+			models := map[string]float64{}
+			for _, m := range u.ModelBuckets {
+				if m.Name == nil || len(m.Windows) != 1 || m.Windows[0].UsedPercent == nil {
+					t.Fatalf("bad model: %+v", m)
+				}
+				models[*m.Name] = *m.Windows[0].UsedPercent
+			}
+			extra := u.Buckets[1].Windows[0].UsedPercent
+			if models["Opus"] != 23.5 || models["Fable"] != 9 || extra == nil || *extra != 25 {
+				t.Fatalf("models: %+v, extra: %+v", models, u.Buckets[1])
+			}
+		})
+	}
+}
+
+func TestClaudeUsageNoPlaceholderAllowance(t *testing.T) {
+	for _, payload := range []string{
+		`{"extra_usage":{"is_enabled":true,"monthly_limit":null,"utilization":0}}`,
+		`{"spend":{"enabled":true,"percent":0,"limit":{"amount_minor":0}}}`,
+	} {
+		mockUsage(t, func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(payload))}, nil
+		})
+		client, _, ctx := startClientMode(t, agentclient.HostCallbacks{}, "unsupported-usage", func(o *claude.Options) {
+			o.ReadUsageToken = func(context.Context) (string, error) { return "fixture", nil }
+		})
+		u, err := client.ReadAccountUsage(ctx)
+		if err != nil || len(u.Buckets) != 1 || u.Buckets[0].Extra == nil || len(u.Buckets[0].Windows) != 0 {
+			t.Errorf("invented an allowance from a missing or zero cap: %+v, %v", u, err)
+		}
+	}
+}
+
 func TestClaudeLegacyUsageOAuth(t *testing.T) {
 	var reads, calls int
 	mockUsage(t, func(r *http.Request) (*http.Response, error) {

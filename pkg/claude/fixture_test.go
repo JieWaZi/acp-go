@@ -347,6 +347,18 @@ func (f *fixture) control(frame fixtureFrame) {
 			}})
 			return
 		}
+		if f.mode == "empty-usage" || f.mode == "named-usage" {
+			limits := map[string]any{}
+			if f.mode == "named-usage" {
+				limits["named_period"] = map[string]any{"utilization": 14}
+			}
+			response = map[string]any{"rate_limits_available": true, "rate_limits": limits}
+			break
+		}
+		if f.mode == "mixed-usage" {
+			response = map[string]any{"subscription_type": "max", "rate_limits_available": true, "rate_limits": json.RawMessage(mixedUsageMeters)}
+			break
+		}
 		if f.mode == "failed-usage" || f.mode == "inapplicable-usage" {
 			response = map[string]any{"rate_limits_available": f.mode == "failed-usage", "rate_limits": nil}
 			break
