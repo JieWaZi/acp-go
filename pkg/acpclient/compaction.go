@@ -32,11 +32,12 @@ func (c *Client) recordCompactionLocked(s *session, b acpmeta.ContextCompaction,
 	if seen {
 		t.compacting--
 		if b.TokensBefore == 0 {
-			b.TokensBefore = old.TokensBefore
+			// A usage report received during summarization cannot retroactively
+			// establish the starting occupancy. Keep even an unknown start.
+			b.TokensBefore, b.EstimatedBefore = old.TokensBefore, old.EstimatedBefore
 		}
-	}
-	if b.TokensBefore == 0 && s.contextUsed != nil {
-		b.TokensBefore = *s.contextUsed
+	} else if b.TokensBefore == 0 && s.contextUsed != nil && *s.contextUsed > 0 {
+		b.TokensBefore, b.EstimatedBefore = *s.contextUsed, true
 	}
 	switch b.Status {
 	case acpmeta.CompactionRunning:

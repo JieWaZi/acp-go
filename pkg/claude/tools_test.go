@@ -22,10 +22,13 @@ func TestClaudeToolStreamAndResults(t *testing.T) {
 		return nil
 	}}, "tool-projection", nil)
 	result := receive(t, ctx, launchPrompt(t, client, ctx, "edit"))
-	if len(boundaries) != 2 || (<-boundaries).Status != acpmeta.CompactionRunning {
+	if len(boundaries) != 2 {
 		t.Fatalf("compaction count: %d", len(boundaries))
 	}
-	if boundary := <-boundaries; boundary.TokensBefore != 900 || boundary.TokensAfter != 120 {
+	if start := <-boundaries; start.Status != acpmeta.CompactionRunning || start.TokensBefore != 820 || !start.EstimatedBefore {
+		t.Fatalf("expected last input estimate at start: %+v", start)
+	}
+	if boundary := <-boundaries; boundary.EstimatedBefore || boundary.TokensBefore != 900 || boundary.TokensAfter != 120 {
 		t.Fatalf("compaction sizes: %+v", boundary)
 	}
 	if result.Outcome == nil || result.Outcome.OperationError != nil {

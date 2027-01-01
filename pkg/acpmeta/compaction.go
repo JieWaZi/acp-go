@@ -18,6 +18,8 @@ type ContextCompaction struct {
 	Status string `json:"status,omitempty"`
 	// TokensBefore is context occupancy before summarization.
 	TokensBefore int64 `json:"tokensBefore,omitempty"`
+	// EstimatedBefore marks a pre-compaction size inferred from an earlier context sample.
+	EstimatedBefore bool `json:"estimatedBefore,omitempty"`
 	// TokensAfter is context occupancy after summarization.
 	TokensAfter int64 `json:"tokensAfter,omitempty"`
 	// EstimatedAfter distinguishes an estimated post-compaction size from a measured count.
@@ -35,6 +37,9 @@ func (c ContextCompaction) Notification(id acp.SessionId) acp.SessionNotificatio
 	}
 	if c.TokensBefore > 0 {
 		fields["tokensBefore"] = c.TokensBefore
+		if c.EstimatedBefore {
+			fields["estimatedBefore"] = true
+		}
 	}
 	if c.TokensAfter > 0 {
 		fields["tokensAfter"] = c.TokensAfter
@@ -63,6 +68,11 @@ func ReadContextCompaction(note acp.SessionNotification) (ContextCompaction, boo
 	}
 	before, _ := usageInteger(fields["tokensBefore"])
 	after, _ := usageInteger(fields["tokensAfter"])
-	estimate, _ := fields["estimatedAfter"].(bool)
-	return ContextCompaction{ID: id, Status: status, TokensBefore: before, TokensAfter: after, EstimatedAfter: after > 0 && estimate}, true
+	estimatedBefore, _ := fields["estimatedBefore"].(bool)
+	estimatedAfter, _ := fields["estimatedAfter"].(bool)
+	return ContextCompaction{
+		ID: id, Status: status,
+		TokensBefore: before, EstimatedBefore: before > 0 && estimatedBefore,
+		TokensAfter: after, EstimatedAfter: after > 0 && estimatedAfter,
+	}, true
 }

@@ -449,7 +449,7 @@ func (f *fixture) user(frame fixtureFrame) {
 			"type": "content_block_start", "index": 0, "content_block": json.RawMessage(`{"type":"tool_use","id":"edit","name":"Edit","input":{}}`),
 		}})
 		f.emit(map[string]any{"type": "assistant", "user_message_uuid": frame.UUID, "uuid": "tools", "message": map[string]any{
-			"id": "tool-message", "model": f.model, "content": json.RawMessage(`[
+			"id": "tool-message", "model": f.model, "usage": map[string]any{"input_tokens": 700, "cache_read_input_tokens": 120}, "content": json.RawMessage(`[
 				{"type":"tool_use","id":"edit","name":"Edit","input":{"file_path":"/tmp/a","old_string":"a","new_string":"b"}},
 				{"type":"tool_use","id":"read","name":"Read","input":{"file_path":"/tmp/a","offset":7}},
 				{"type":"tool_use","id":"grep","name":"Grep","input":{"path":"/tmp"}},

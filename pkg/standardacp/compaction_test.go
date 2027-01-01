@@ -195,8 +195,11 @@ func TestKimiBackgroundCompaction(t *testing.T) {
 			if !ok || !done || start.ID == "" || start.ID != end.ID || start.Status != acpmeta.CompactionRunning || end.Status != tc.status {
 				t.Fatalf("start=%+v end=%+v", start, end)
 			}
+			if start.TokensBefore != 14001 || !start.EstimatedBefore {
+				t.Fatalf("usage sample must be labeled as an estimate: %+v", start)
+			}
 			if tc.status == "" {
-				if end.TokensBefore != 14007 || end.TokensAfter != 14550 || out.ContextUsage.UsedTokens == nil || *out.ContextUsage.UsedTokens != 14550 || out.ContextUsage.Estimated {
+				if end.EstimatedBefore || end.TokensBefore != 14007 || end.TokensAfter != 14550 || out.ContextUsage.UsedTokens == nil || *out.ContextUsage.UsedTokens != 14550 || out.ContextUsage.Estimated {
 					t.Fatalf("end=%+v context=%+v", end, out.ContextUsage)
 				}
 			} else if end.TokensAfter != 0 || out.ContextUsage.UsedTokens == nil || *out.ContextUsage.UsedTokens != 14001 {
@@ -260,6 +263,27 @@ func TestKimiCompactionStop(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("cancel did not release owner")
+	}
+}
+
+func TestCompactionUsesOnlyPreStartSamples(t *testing.T) {
+	const start = `{"sessionUpdate":"compaction_update","status":"in_progress","compactionId":"c"}`
+	const usage = `{"sessionUpdate":"usage_update","used":210,"size":1000}`
+	const end = `{"sessionUpdate":"compaction_update","status":"completed","compactionId":"c"}`
+	for _, before := range []bool{true, false} {
+		reports := start + "," + usage
+		if before {
+			reports = usage + "," + start
+		}
+		notes, _ := replayNotifications(t, standardacp.OpenCode, `[{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}},`+reports+","+end+"]")
+		if len(notes) != 4 {
+			t.Fatalf("received %d notes", len(notes))
+		}
+		done, ok := acpmeta.ReadContextCompaction(notes[3])
+		if !ok || done.Status != "" || before && (done.TokensBefore != 210 || !done.EstimatedBefore) ||
+			!before && (done.TokensBefore != 0 || done.EstimatedBefore) {
+			t.Errorf("usage before start=%v, completion=%+v", before, done)
+		}
 	}
 }
 

@@ -272,6 +272,7 @@ func (s *session) observeCompactionLocked(m *protocol.SystemMessage) {
 			update.Status = acpmeta.CompactionRunning
 			if used := inv.outcome.ContextUsage.UsedTokens; used != nil {
 				update.TokensBefore = *used
+				update.EstimatedBefore = inv.outcome.ContextUsage.Estimated
 			}
 		default:
 			return

@@ -315,6 +315,7 @@ func (e *turnEvents) apply(line []byte) bool {
 			boundary := acpmeta.ContextCompaction{ID: e.compacting, Status: acpmeta.CompactionRunning}
 			if used := e.outcome.ContextUsage.UsedTokens; used != nil {
 				boundary.TokensBefore = *used
+				boundary.EstimatedBefore = e.outcome.ContextUsage.Estimated
 			}
 			e.notify(boundary.Notification(e.session.id), len(line))
 		}

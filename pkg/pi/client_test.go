@@ -292,6 +292,9 @@ func TestPiCompactionCountsAndContext(t *testing.T) {
 			t.Errorf("%s: no paired compaction: %+v", prompt, boundaries)
 			continue
 		}
+		if prompt == "auto" && (boundaries[0].TokensBefore != 77 || !boundaries[0].EstimatedBefore) {
+			t.Errorf("missing estimated pre-compaction sample: %+v", boundaries[0])
+		}
 		end := boundaries[1]
 		switch prompt {
 		case "cancelled-compact", "failed-compact", "unfinished-compact":
@@ -303,7 +306,7 @@ func TestPiCompactionCountsAndContext(t *testing.T) {
 				t.Errorf("%s: invented compaction: %+v", prompt, end)
 			}
 		default:
-			if end.Status != "" || end.TokensBefore != 181 || end.TokensAfter != 31 {
+			if end.Status != "" || end.EstimatedBefore || end.TokensBefore != 181 || end.TokensAfter != 31 {
 				t.Errorf("%s: missing size: %+v", prompt, end)
 			}
 		}
