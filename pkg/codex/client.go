@@ -57,6 +57,9 @@ type Options struct {
 	StartupConfig map[string]json.RawMessage
 	// ConfigOverrides contains native thread configuration overrides.
 	ConfigOverrides map[string]json.RawMessage
+	// SeparateTerminalOutput delivers terminal_output_delta without duplicating
+	// its text in Content. Hosts opting in must retain the delta stream.
+	SeparateTerminalOutput bool
 	// DefaultModeRequestUserInput enables ordinary-mode questions when no setting overrides it.
 	DefaultModeRequestUserInput bool
 }

@@ -228,12 +228,16 @@ func (c *Client) streamMessageLocked(t *turn, id, delta string) {
 			prefix = &messagePrefix{digest: sha256.New()}
 			t.streamed[id] = prefix
 		}
-		prefix.size = min(prefix.size+len(delta), maxFrameBytes+1)
-		if prefix.size <= maxFrameBytes {
-			_, _ = prefix.digest.Write([]byte(delta))
-		}
+		prefix.appendDelta(delta)
 	}
 	c.queueLocked(t, agentMessage(id, delta, acpmeta.MessagePhaseUnknown, false, nil), nil)
+}
+
+func (p *messagePrefix) appendDelta(delta string) {
+	p.size = min(p.size+len(delta), maxFrameBytes+1)
+	if p.size <= maxFrameBytes {
+		_, _ = p.digest.Write([]byte(delta))
+	}
 }
 
 func (p *messagePrefix) matches(text string) bool {
@@ -1105,7 +1109,20 @@ func (c *Client) emitToolOutputLocked(t *turn, method string, event turnEvent) {
 		state.output = event.Delta
 		t.tools[event.ItemID] = state
 	}
-	update := acp.UpdateToolCall(acp.ToolCallId(event.ItemID), acp.WithUpdateContent([]acp.ToolCallContent{acp.ToolContent(acp.TextBlock(event.Delta))}))
+	update := acp.UpdateToolCall(acp.ToolCallId(event.ItemID))
+	if c.options.SeparateTerminalOutput && !c.fullTerminalOutput {
+		// The host persists an independent stream. Keep only the digest needed
+		// to recognize a byte-identical final command body.
+		if state.itemType == "commandExecution" {
+			if state.streamed == nil {
+				state.streamed = &messagePrefix{digest: sha256.New()}
+				t.tools[event.ItemID] = state
+			}
+			state.streamed.appendDelta(event.Delta)
+		}
+	} else {
+		update.ToolCallUpdate.Content = []acp.ToolCallContent{acp.ToolContent(acp.TextBlock(event.Delta))}
+	}
 	update.ToolCallUpdate.Meta = map[string]any{key: map[string]any{"terminal_id": event.ItemID, "data": event.Delta}}
 	c.queueLocked(t, update, nil)
 }

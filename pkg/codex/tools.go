@@ -15,6 +15,8 @@ type toolState struct {
 	itemType protocol.ThreadItemType
 	// complete fences late deltas and repeated terminal items.
 	complete bool
+	// streamed verifies the completed command against emitted terminal deltas.
+	streamed *messagePrefix
 	// output holds accumulated terminal text for snapshot consumers.
 	output string
 	// receivers remembers targets omitted from a timed-out collaboration result.
@@ -47,7 +49,11 @@ func (c *Client) toolItemLocked(t *turn, item protocol.ThreadItem, complete bool
 	}
 	state.itemType, state.complete = item.Type, complete
 	if complete {
-		state.output, state.receivers = "", nil
+		if body := item.AggregatedOutput; body != nil && state.streamed != nil && state.streamed.size == len(*body) && state.streamed.matches(*body) {
+			// Clear any earlier preview, preserving all exit data and locations.
+			call.Content = []acp.ToolCallContent{}
+		}
+		state.streamed, state.output, state.receivers = nil, "", nil
 	} else if item.Type == "collabAgentToolCall" {
 		// The callback owns the projected input and can mutate its slice.
 		state.receivers = slices.Clone(item.ReceiverThreadIDS)
