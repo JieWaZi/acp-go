@@ -409,6 +409,9 @@ func TestAppServerFixture(t *testing.T) {
 			nativeTurn = fmt.Sprintf("turn-%d", turnNumber)
 			emit("turn/started", turn("inProgress"))
 			ack(map[string]any{})
+			if mode != "compact_unconfirmed" {
+				emit("thread/compacted", map[string]any{"threadId": "thread-1", "turnId": nativeTurn})
+			}
 			emit("turn/completed", turn("completed"))
 		case "":
 			if string(call.ID) == `"owned-approval"` {
@@ -881,10 +884,18 @@ func TestForeignUsageBreaksCumulativeContinuity(t *testing.T) {
 	}
 }
 
+func TestCompactRejectsUnconfirmedCompletion(t *testing.T) {
+	c, ctx, session, _ := newFixture(t, "compact_unconfirmed", agentclient.HostCallbacks{})
+	reply, err := c.Compact(ctx, acpmeta.CompactRequest{SessionID: string(session)})
+	if err == nil || reply.TurnID == "" || reply.Compaction != nil {
+		t.Fatalf("unconfirmed command = %+v, err=%v", reply, err)
+	}
+}
+
 func TestCompactClaimsNativeLifecycleWithoutPrompt(t *testing.T) {
 	c, ctx, session, trace := newFixture(t, "normal", agentclient.HostCallbacks{})
 	reply, err := c.Compact(ctx, acpmeta.CompactRequest{SessionID: string(session)})
-	if err != nil || reply.TurnID != "turn-1" || reply.Status != "completed" {
+	if err != nil || reply.TurnID != "turn-1" || reply.Status != "completed" || reply.Compaction == nil {
 		t.Fatalf("compaction did not capture its lifecycle: %+v %v", reply, err)
 	}
 	data, err := os.ReadFile(trace)

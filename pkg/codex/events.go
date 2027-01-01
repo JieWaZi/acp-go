@@ -293,13 +293,6 @@ func (c *Client) compactedLocked(t *turn) {
 		}
 		c.syncUsageLocked(t, false)
 	}
-	if t.compact {
-		if t.compaction != nil {
-			sizes := *t.compaction
-			t.outcome.Compaction = &sizes
-		}
-		return
-	}
 	if t.compacted {
 		return
 	}
@@ -307,6 +300,11 @@ func (c *Client) compactedLocked(t *turn) {
 	var boundary acpmeta.ContextCompaction
 	if t.compaction != nil {
 		boundary = *t.compaction
+	}
+	if t.compact {
+		// A legacy confirmation can carry no sizes. Its presence is still evidence.
+		t.outcome.Compaction = &boundary
+		return
 	}
 	note := boundary.Notification(t.session.id)
 	c.queueLocked(t, note.Update, note.Meta)
@@ -406,6 +404,9 @@ func (c *Client) captureTerminalLocked(t *turn, native protocol.TurnElement) {
 	}
 	for _, item := range native.Items {
 		c.receiveItemLocked(t, item, true)
+	}
+	if t.compact && t.outcome.Turn.Status == acpmeta.NativeTurnCompleted && t.outcome.Compaction == nil {
+		t.outcome.OperationError = errors.New("Codex did not confirm manual compaction")
 	}
 	t.nativeStatus = string(native.Status)
 	if t.consumed == nil && t.contextUsage.UsedTokens == nil && (t.previous == nil || !t.previous.disputed) {
