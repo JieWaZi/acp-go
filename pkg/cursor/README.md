@@ -12,7 +12,7 @@
 
 `Options.Executable` 为空时查找 `cursor-agent`，也识别指向该 CLI 的官方 `agent` 别名。权限档支持原生默认和 `full-access`；原生 ACP 不支持的自动审查明确拒绝。
 
-额度通过调用方绑定的 Dashboard 登录读取。核对 `GetMe` 后，`GetPlanInfo.planInfo.planName` 提供套餐名称。按 [OpenBot 的窗口映射](https://github.com/openbot-hub/openbot/blob/main/src/backend/cursor-usage.ts)，合并计划使用总量，分账计划保留 Auto、API 和独立上报的总量。`category` 分别为 `auto`、`api`、`total`。总量缺失时只展示实际返回的明细。
+额度通过调用方绑定的 Dashboard 登录读取。钥匙串等没有本地用户编号的登录可显式启用 `UseLoginStatus`，仅在额度查询时通过 `status --format json` 获取编号。核对 `GetMe` 后，`GetPlanInfo.planInfo.planName` 提供套餐名称。按 [OpenBot 的窗口映射](https://github.com/openbot-hub/openbot/blob/main/src/backend/cursor-usage.ts)，合并计划使用总量，分账计划保留 Auto、API 和独立上报的总量。`category` 分别为 `auto`、`api`、`total`。总量缺失时只展示实际返回的明细。
 
 核对 Cursor CLI `2026.12.15-99da7c2` 的原生 ACP 扩展后，`cursor/task` 的子代理身份、角色、请求模型和耗时保存在工具更新的同名 `_meta` 下。`cursor/generate_image` 使用标准位置字段记录输出路径，参考图路径单独保存在同名 `_meta` 下。
 

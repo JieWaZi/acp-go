@@ -1197,6 +1197,63 @@ func TestDashboardReadsOnlyBoundDefaultCredential(t *testing.T) {
 	requireTerminal(t, run(), acp.StopReasonEndTurn)
 }
 
+func TestDashboardBindsKeychainLoginOnlyOnUsageRead(t *testing.T) {
+	for _, scenario := range []string{"signed-in", "status-signed-out", "wrong-bearer"} {
+		t.Run(scenario, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				switch filepath.Base(r.URL.Path) {
+				case "GetMe":
+					if scenario == "wrong-bearer" {
+						_, _ = io.WriteString(w, `{"userId":7}`)
+						return
+					}
+					_, _ = io.WriteString(w, `{"userId":2147483201}`)
+				case "GetCurrentPeriodUsage":
+					_, _ = io.WriteString(w, `{"planUsage":{"totalPercentUsed":50}}`)
+				case "GetPlanInfo":
+					_, _ = io.WriteString(w, `{"isMerged":true}`)
+				}
+			}))
+			defer server.Close()
+			ctx := t.Context()
+			binary, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			trace := filepath.Join(dir, "wire")
+			o := cursor.Options{Executable: binary, PrefixArgs: []string{"-test.run=^TestCursorFixture$", "--"}, WorkingDirectory: dir,
+				Environment: append(os.Environ(), "CURSOR_NEXT_FIXTURE=1", "CURSOR_NEXT_SCENARIO="+scenario, "CURSOR_NEXT_TRACE="+trace, "CURSOR_API_KEY=")}
+			o.Credential = cursor.CredentialSelection{Source: cursor.DefaultLogin, ID: "system"}
+			o.Dashboard = &cursor.Dashboard{UseLoginStatus: true, Endpoint: server.URL, Credential: func(_ context.Context, binding cursor.CredentialSelection) (cursor.DashboardCredential, error) {
+				return cursor.DashboardCredential{Selection: binding, AccessToken: "fixture"}, nil
+			}}
+
+			client, err := cursor.NewClient(ctx, o, agentclient.HostCallbacks{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close(ctx)
+			if _, err := os.Stat(trace); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("status queried during construction")
+			}
+			usage, err := client.ReadAccountUsage(ctx)
+			if scenario == "signed-in" {
+				if err != nil || len(usage.Buckets) != 1 || calls.Load() != 3 {
+					t.Fatalf("dashboard: %v, calls=%d", err, calls.Load())
+				}
+			} else if !errors.Is(err, cursor.ErrQuotaCredential) || (scenario == "wrong-bearer" && calls.Load() != 1) || (scenario == "status-signed-out" && calls.Load() != 0) {
+				t.Fatalf("unverified identity: %v, calls=%d", err, calls.Load())
+			}
+			if body, err := os.ReadFile(trace); err != nil || string(body) != "status\n" {
+				t.Fatalf("commands: %q, %v", body, err)
+			}
+		})
+	}
+}
+
 func TestDashboardDefaultOriginIgnoresCLIEnvironment(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()

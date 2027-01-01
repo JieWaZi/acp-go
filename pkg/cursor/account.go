@@ -61,6 +61,9 @@ type Dashboard struct {
 	Endpoint string
 	// ExpectedUserID is the verified native status user required for quota reads.
 	ExpectedUserID string
+	// UseLoginStatus binds a missing user ID through the selected CLI only during a quota read.
+	// The Dashboard bearer must still prove the same user through GetMe.
+	UseLoginStatus bool
 	// HTTPClient provides optional caller-owned transport.
 	HTTPClient *http.Client
 	// Credential resolves exactly the requested login without ambient fallback.
@@ -317,7 +320,21 @@ func (c *Client) ReadAccountUsage(ctx context.Context) (acpmeta.AccountUsage, er
 
 	op, cancel := c.managementContext(ctx, 10*time.Second)
 	defer cancel()
-	usage, err := c.opts.Dashboard.read(op, c.opts.Credential)
+	dashboard := *c.opts.Dashboard
+	if dashboard.ExpectedUserID == "" && dashboard.UseLoginStatus {
+		if c.opts.Credential.ID == "" || c.opts.Credential.Source != DefaultLogin || dashboard.Credential == nil {
+			return acpmeta.AccountUsage{}, ErrQuotaCredential
+		}
+		login, err := c.ReadLoginStatus(op)
+		if err != nil {
+			return acpmeta.AccountUsage{}, err
+		}
+		if !login.Authenticated || login.UserID == "" {
+			return acpmeta.AccountUsage{}, ErrQuotaCredential
+		}
+		dashboard.ExpectedUserID = login.UserID
+	}
+	usage, err := dashboard.read(op, c.opts.Credential)
 	if ctx.Err() != nil {
 		return acpmeta.AccountUsage{}, ctx.Err()
 	}
