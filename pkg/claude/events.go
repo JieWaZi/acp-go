@@ -344,7 +344,7 @@ func (s *session) assistantLocked(m *protocol.AssistantMessage) {
 	previous := inv.outcome.ContextUsage
 	s.applyContextLocked(inv, m)
 	if next := inv.outcome.ContextUsage; next.UsedTokens != nil && next.WindowTokens != nil &&
-		(previous.UsedTokens == nil || previous.WindowTokens == nil || *previous.UsedTokens != *next.UsedTokens || *previous.WindowTokens != *next.WindowTokens) {
+		(previous.Estimated != next.Estimated || previous.UsedTokens == nil || previous.WindowTokens == nil || *previous.UsedTokens != *next.UsedTokens || *previous.WindowTokens != *next.WindowTokens) {
 		s.sendTurnLocked(inv, usageUpdate(next), nil)
 	}
 	o := &inv.output
@@ -552,7 +552,11 @@ func usageUpdate(ctx agentclient.ContextUsage) acp.SessionUpdate {
 	if ctx.UsedTokens == nil || ctx.WindowTokens == nil {
 		return metaEvent()
 	}
-	return acp.SessionUpdate{UsageUpdate: &acp.SessionUsageUpdate{SessionUpdate: "usage_update", Used: int(*ctx.UsedTokens), Size: int(*ctx.WindowTokens)}}
+	update := &acp.SessionUsageUpdate{SessionUpdate: "usage_update", Used: int(*ctx.UsedTokens), Size: int(*ctx.WindowTokens)}
+	if ctx.Estimated {
+		update.Meta = map[string]any{acpmeta.ContextEstimatedKey: true}
+	}
+	return acp.SessionUpdate{UsageUpdate: update}
 }
 
 func promptContent(prompt []acp.ContentBlock) (json.RawMessage, error) {

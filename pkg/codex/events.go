@@ -266,8 +266,33 @@ func (t *turnUsage) beginCompaction() {
 	t.compaction = &acpmeta.ContextCompaction{TokensBefore: used}
 }
 
-func (c *Client) compactedLocked(t *turn) {
+func (t *turnUsage) finishCompaction() {
+	if t.compactionEnded {
+		return
+	}
 	t.compactionEnded = true
+	if t.compaction != nil && t.compaction.TokensAfter > 0 {
+		return
+	}
+	// The pre-compact reading is obsolete. Retain the immutable billing floor
+	// and leave a later post-compact sample intact on duplicate completion.
+	t.contextUsage.UsedTokens = nil
+	if t.previous != nil {
+		checkpoint := *t.previous
+		checkpoint.used = 0
+		t.previous = &checkpoint
+	}
+}
+
+func (c *Client) compactedLocked(t *turn) {
+	if !t.compactionEnded {
+		old := t.previous
+		t.finishCompaction()
+		if t.session.usageCheckpoint == old {
+			t.session.usageCheckpoint = t.previous
+		}
+		c.syncUsageLocked(t, false)
+	}
 	if t.compact {
 		if t.compaction != nil {
 			sizes := *t.compaction
@@ -980,7 +1005,9 @@ func (c *Client) retainEarlyLocked(t *turn, method string, raw json.RawMessage, 
 		case protocol.MethodItemStarted:
 			candidate.usage.beginCompaction()
 		case protocol.MethodItemCompleted, protocol.MethodThreadCompacted:
-			candidate.usage.compactionEnded = true
+			if method == protocol.MethodThreadCompacted || value(event.Item.Status) == "" || value(event.Item.Status) == "completed" {
+				candidate.usage.finishCompaction()
+			}
 		case protocol.MethodThreadTokenUsageUpdated:
 			var update tokenUsageEvent
 			if json.Unmarshal(raw, &update) == nil {

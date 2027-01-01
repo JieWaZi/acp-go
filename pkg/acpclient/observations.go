@@ -351,6 +351,12 @@ func (c *Client) foldTurnUpdateLocked(t *turn, update receivedUpdate) {
 			t.session.contextUsed = used
 			t.contextUsage.UsedTokens = used
 			t.contextUsage.Estimated = true
+			if u.UsageUpdate != nil {
+				if u.UsageUpdate.Meta == nil {
+					u.UsageUpdate.Meta = make(map[string]any)
+				}
+				u.UsageUpdate.Meta[acpmeta.ContextEstimatedKey] = true
+			}
 		}
 		if size := nonnegative(update.usage.Size); size != nil && *size > 0 {
 			t.contextUsage.WindowTokens = size

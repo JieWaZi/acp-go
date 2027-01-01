@@ -25,3 +25,18 @@ func TestContextEstimateUsesLatestRootInput(t *testing.T) {
 		t.Fatalf("context used = %v", n)
 	}
 }
+
+func TestLiveEstimateHasExplicitProvenance(t *testing.T) {
+	inv := &invocation{}
+	m, err := protocol.DecodeMessage([]byte(`{"type":"assistant","message":{"id":"a","model":"claude","usage":{"input_tokens":123}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var s session
+	s.applyContextLocked(inv, m)
+	window := int64(200000)
+	inv.outcome.ContextUsage.WindowTokens = &window
+	if usageUpdate(inv.outcome.ContextUsage).UsageUpdate.Meta["acp-go/context-estimated"] != true {
+		t.Fatal("estimate looked like a measurement")
+	}
+}

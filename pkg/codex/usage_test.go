@@ -219,3 +219,19 @@ func TestCodexSpendJumpCountsOnlyAttributedLastRequest(t *testing.T) {
 		t.Fatalf("unrelated cumulative spend: %+v", u.usage)
 	}
 }
+
+func TestCompactionDiscardsStaleOccupancyWithoutLosingSpend(t *testing.T) {
+	counts := &tokenCounters{Input: pointer(int64(24)), Read: pointer(int64(2)), Output: pointer(int64(2)), Reasoning: pointer(int64(1)), Context: pointer(int64(26))}
+	var u turnUsage
+	u.capture(tokenSnapshot{Last: counts, Total: counts, Window: pointer(int64(100))})
+	u.beginCompaction()
+	u.finishCompaction()
+	if u.contextUsage.UsedTokens != nil || u.previous.used != 0 || value(u.previous.total.Context) != 26 || value(u.usage.InputTokens) != 22 {
+		t.Fatal("old context survived or spend changed")
+	}
+	u.capture(tokenSnapshot{Last: &tokenCounters{Context: pointer(int64(12))}, Total: counts, Window: pointer(int64(100))})
+	u.finishCompaction()
+	if value(u.contextUsage.UsedTokens) != 12 {
+		t.Fatal("legacy duplicate erased newer occupancy")
+	}
+}

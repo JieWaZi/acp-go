@@ -5,6 +5,9 @@ import (
 	"math"
 )
 
+// ContextEstimatedKey marks an estimated occupancy on a live ACP usage_update.
+const ContextEstimatedKey = "acp-go/context-estimated"
+
 const turnUsageKey = "acp-go/turn-usage"
 
 // TurnUsage is a replaceable invocation snapshot with independent token and valuation evidence.
