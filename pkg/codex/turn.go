@@ -75,6 +75,8 @@ type turn struct {
 	autonomous bool
 	// compact distinguishes native compaction from a user prompt.
 	compact bool
+	// compactionStarted prevents duplicate progress on replay.
+	compactionStarted bool
 	// compacted folds the legacy notification and canonical item into one boundary.
 	compacted bool
 	// writing is the linearized decision to allow native write.
@@ -205,9 +207,10 @@ func (c *Client) installTurnLocked(ctx context.Context, s *session, compact, ret
 		updates: make(chan observation, maxPendingUpdates), observerDone: make(chan struct{}),
 		admission: agentclient.AdmissionNotAccepted, tools: make(map[string]toolState), streamed: make(map[string]*messagePrefix),
 		steerInputs: make(map[string]struct{}), completedMessages: make(map[string]struct{}),
-		turnUsage: turnUsage{model: value(s.settings.Observed.Model), previous: s.usageCheckpoint, usageGap: s.usageCheckpoint == nil || s.usageCheckpoint.disputed},
+		turnUsage: turnUsage{fresh: s.freshUsage, model: value(s.settings.Observed.Model), previous: s.usageCheckpoint, usageGap: s.usageCheckpoint == nil || s.usageCheckpoint.disputed},
 		outcome:   agentclient.NativeOutcome{Turn: acpmeta.NativeTurn{InvocationID: newID(), Origin: acpmeta.NativeTurnOriginHost}},
 	}
+	s.freshUsage = false
 	if t.previous != nil {
 		t.usageHigh = t.previous.total.Context
 	}
@@ -762,7 +765,7 @@ func (c *Client) Compact(ctx context.Context, request acpmeta.CompactRequest) (a
 	if o.Turn.Usage != nil {
 		meta = acpmeta.WithTurnUsage(meta, *o.Turn.Usage)
 	}
-	return acpmeta.CompactResponse{TurnID: value(o.Turn.NativeTurnID), Status: t.nativeStatus, Meta: meta}, errors.Join(err, o.NativeFailure, o.OperationError, o.DeliveryError)
+	return acpmeta.CompactResponse{TurnID: value(o.Turn.NativeTurnID), Status: t.nativeStatus, Meta: meta, Compaction: o.Compaction}, errors.Join(err, o.NativeFailure, o.OperationError, o.DeliveryError)
 }
 
 func value[T any](v *T) (out T) {

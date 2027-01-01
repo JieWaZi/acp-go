@@ -76,7 +76,7 @@ func TestCodexToolLifecycleAndHistory(t *testing.T) {
 		},
 	})
 	result := reserve(t, c, ctx, session, agentclient.PromptOptions{})()
-	if len(boundaries) != 1 {
+	if len(boundaries) != 2 || (<-boundaries).Status != acpmeta.CompactionRunning {
 		t.Fatalf("compaction count: %d", len(boundaries))
 	}
 	if boundary := <-boundaries; boundary.TokensBefore != 900 || boundary.TokensAfter != 120 {
@@ -156,7 +156,7 @@ func TestCodexCompactionSizesBeforeAdmission(t *testing.T) {
 			t.Fatalf("turn %d: %+v", i, r)
 		}
 	}
-	if len(boundaries) != 1 || boundaries[0].TokensBefore != 900 || boundaries[0].TokensAfter != 120 {
+	if len(boundaries) != 2 || boundaries[0].Status != acpmeta.CompactionRunning || boundaries[0].TokensBefore != 900 || boundaries[0].TokensAfter != 0 || boundaries[1].TokensBefore != 900 || boundaries[1].TokensAfter != 120 {
 		t.Fatalf("early compaction: %+v", boundaries)
 	}
 }

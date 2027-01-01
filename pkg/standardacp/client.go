@@ -94,6 +94,13 @@ func NewClient(ctx context.Context, options Options, host agentclient.HostCallba
 	switch options.Provider {
 	case Antigravity:
 		protocol.NormalizeTool = normalizeAntigravityTool
+		protocol.StaleCompactionUsage = true
+		if !slices.ContainsFunc(environment, func(v string) bool {
+			raw, ok := strings.CutPrefix(v, "AGY_CLI_AUTO_COMPACT_OVERRIDE=")
+			return ok && strings.TrimSpace(raw) != ""
+		}) {
+			protocol.WorkingWindow = antigravityWorkingWindow
+		}
 		// The ACP front process multiplexes sessions. Keep each workspace in its own worker.
 		args = append(args, "--process-per-session")
 		environment = append(environment, "AGY_CLI_DISABLE_AUTO_UPDATE=true")
@@ -267,4 +274,25 @@ func openCodeSessionMissing(err *acp.RequestError, id acp.SessionId) bool {
 func exactResourceSessionMissing(err *acp.RequestError, id acp.SessionId) bool {
 	data, _ := err.Data.(map[string]any)
 	return err.Code == -32002 && data["uri"] == string(id)
+}
+
+// agy 1.6.6 advertises the model ceiling even when its default auto-compact
+// budget is lower. Unknown and gateway model IDs keep the reported window.
+func antigravityWorkingWindow(model string, reported int64) int64 {
+	if reported != 1048576 {
+		return reported
+	}
+	if i := strings.LastIndexByte(model, '-'); i > 0 {
+		switch model[i+1:] {
+		case "none", "minimal", "low", "medium", "high", "xhigh", "max":
+			model = model[:i]
+		}
+	}
+	switch model {
+	case "gemini-4-neon", "gemini-4-carbon", "gemini-helium", "gemini-4-helium", "gemini-4-hydrogen", "gemini-4-hydrogen-tiered", "gemini-pro-orchestrator-neon", "gemini-pro-orchestrator":
+		return 512000
+	case "claude-opus-5-5", "claude-sonnet-5-5":
+		return 840000
+	}
+	return reported
 }

@@ -91,6 +91,8 @@ type session struct {
 	inputs map[string]struct{}
 	// mcpServers stores the requested names and whether startup failure was published.
 	mcpServers map[string]bool
+	// freshUsage limits zero-baseline attribution to a newly created thread.
+	freshUsage bool
 	// usageCheckpoint keeps the cumulative floor and whether it needs corroboration.
 	usageCheckpoint *tokenCheckpoint
 }
@@ -310,7 +312,7 @@ func (c *Client) open(ctx context.Context, method string, input openInput, repla
 			return acp.NewSessionResponse{}, err
 		}
 	}
-	s := &session{cwd: input.cwd, roots: roots[1:], mode: mode, models: models, busy: true,
+	s := &session{freshUsage: method == "thread/start", cwd: input.cwd, roots: roots[1:], mode: mode, models: models, busy: true,
 		settings: SessionSettings{Requested: intent}, inputs: make(map[string]struct{}), mcpServers: make(map[string]bool)}
 	s.admittedModel = value(intent.Model)
 	s.inheritedTier, _ = intent.ServiceTier.Value()

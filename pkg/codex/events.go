@@ -268,7 +268,14 @@ func (t *turnUsage) beginCompaction() {
 
 func (c *Client) compactedLocked(t *turn) {
 	t.compactionEnded = true
-	if t.compacted || t.compact {
+	if t.compact {
+		if t.compaction != nil {
+			sizes := *t.compaction
+			t.outcome.Compaction = &sizes
+		}
+		return
+	}
+	if t.compacted {
 		return
 	}
 	t.compacted = true
@@ -288,8 +295,21 @@ func (c *Client) receiveItemLocked(t *turn, item protocol.ThreadItem, complete b
 	case "contextCompaction":
 		if !complete {
 			t.beginCompaction()
+			if !t.compact && !t.compacted && !t.compactionStarted && t.compaction != nil {
+				t.compactionStarted = true
+				note := (acpmeta.ContextCompaction{Status: acpmeta.CompactionRunning, TokensBefore: t.compaction.TokensBefore}).Notification(t.session.id)
+				c.queueLocked(t, note.Update, note.Meta)
+			}
 		} else if value(item.Status) == "" || value(item.Status) == "completed" {
 			c.compactedLocked(t)
+		} else if !t.compact && !t.compacted && t.compactionStarted {
+			status := acpmeta.CompactionFailed
+			if value(item.Status) == "cancelled" || value(item.Status) == "interrupted" {
+				status = acpmeta.CompactionCancelled
+			}
+			note := (acpmeta.ContextCompaction{Status: status}).Notification(t.session.id)
+			c.queueLocked(t, note.Update, note.Meta)
+			t.compactionStarted, t.compactionEnded, t.compaction = false, false, nil
 		}
 	case "userMessage":
 		if id := value(item.ClientID); id != "" {
@@ -363,7 +383,7 @@ func (c *Client) captureTerminalLocked(t *turn, native protocol.TurnElement) {
 		c.receiveItemLocked(t, item, true)
 	}
 	t.nativeStatus = string(native.Status)
-	if t.consumed == nil && (t.previous == nil || !t.previous.disputed) {
+	if t.consumed == nil && t.contextUsage.UsedTokens == nil && (t.previous == nil || !t.previous.disputed) {
 		t.session.usageCheckpoint = nil
 	}
 	c.orderOutcomeLocked(t)
@@ -529,10 +549,14 @@ type tokenCheckpoint struct {
 // turnUsage folds native accounting evidence without publishing or changing
 // session ownership. Unconfirmed candidates and a bound turn use this one rule.
 type turnUsage struct {
+	// fresh allows full coverage only when the first request matches all thread counters.
+	fresh bool
 	// compaction collects context sizes only between the start and completion.
 	compaction *acpmeta.ContextCompaction
 	// compactionEnded freezes sizes even if delivery waits for turn correlation.
 	compactionEnded bool
+	// compactionReset allows at most one verified counter reset per boundary.
+	compactionReset bool
 	// model is the observed model, possibly superseded by reroute evidence.
 	model string
 	// rerouted means one model cannot describe all observed consumption.
@@ -573,9 +597,10 @@ func (t *turn) breakUsageContinuity() {
 
 func (c *Client) captureUsageLocked(t *turn, snapshot tokenSnapshot) {
 	previous := t.usage
+	oldContext := t.contextUsage
 	t.turnUsage.capture(snapshot)
 	t.session.usageCheckpoint = t.previous
-	c.syncUsageLocked(t, previous != t.usage)
+	c.syncUsageLocked(t, previous != t.usage || value(oldContext.UsedTokens) != value(t.contextUsage.UsedTokens) || value(oldContext.WindowTokens) != value(t.contextUsage.WindowTokens))
 }
 
 func (t *turnUsage) checkpoint(total *tokenCounters, disputed bool) {
@@ -586,6 +611,7 @@ func (t *turnUsage) checkpoint(total *tokenCounters, disputed bool) {
 }
 
 func (t *turnUsage) breakUsageContinuity() {
+	t.fresh = false
 	t.previous = nil
 	t.markUsageGap()
 }
@@ -610,15 +636,21 @@ func (t *turnUsage) usageCoverage() string {
 func (t *turnUsage) capture(snapshot tokenSnapshot) {
 	// A summarization request can consume tokens; only a restatement with
 	// the same cumulative count proves the resulting context occupancy.
-	if boundary := t.compaction; boundary != nil && !t.compactionEnded && snapshot.Last != nil {
+	if boundary := t.compaction; boundary != nil && !t.compactionEnded && snapshot.Last != nil && value(snapshot.Last.Context) > 0 {
 		boundary.TokensAfter = 0
 		if t.previous != nil && !t.previous.disputed && snapshot.Total != nil && snapshot.Total.Context != nil && value(t.previous.total.Context) == *snapshot.Total.Context {
 			boundary.TokensAfter = value(snapshot.Last.Context)
 		}
 	}
 	last, total := snapshot.Last, snapshot.Total
-	if last != nil {
-		t.contextUsage = agentclient.ContextUsage{UsedTokens: nonnegative(last.Context), WindowTokens: nonnegative(snapshot.Window)}
+	if last != nil && value(last.Context) > 0 {
+		t.contextUsage = agentclient.ContextUsage{UsedTokens: last.Context}
+		if value(snapshot.Window) > 0 {
+			t.contextUsage.WindowTokens = snapshot.Window
+		}
+	}
+	if last != nil && last.Context != nil && *last.Context <= 0 && (total == nil || value(total.Context) <= 0) {
+		return
 	}
 	if total == nil || nonnegative(total.Context) == nil {
 		t.breakUsageContinuity()
@@ -629,6 +661,20 @@ func (t *turnUsage) capture(snapshot tokenSnapshot) {
 	switch {
 	case t.previous != nil:
 		before := t.previous.total
+		// Codex restates occupancy after compaction with unchanged cumulative spend.
+		// Do not manufacture a zero-cost request or invalidate a complete baseline.
+		if value(total.Context) == value(before.Context) && !t.previous.disputed {
+			t.checkpoint(before, false)
+			return
+		}
+		if t.compactionEnded && !t.compactionReset && value(total.Context) < value(before.Context) && last != nil && value(last.Context) > 0 && matchesLastRequest(*total, last) {
+			// A confirmed compact may reset the cumulative epoch. Only a full
+			// matching request can establish the new baseline.
+			delta = *last
+			t.usageHigh = nil
+			t.compactionReset = true
+			break
+		}
 		if countersRegressed(total, before) {
 			// A lower report is not a new counter epoch. Keep the high
 			// water mark and avoid charging the disputed interval.
@@ -651,13 +697,20 @@ func (t *turnUsage) capture(snapshot tokenSnapshot) {
 				return
 			}
 		}
+		// The cumulative ledger can advance for work outside this request.
+		// Keep only a fully reported last request when the advance exceeds it.
+		if last != nil && value(last.Context) > 0 && value(delta.Context) > value(last.Context) && validRequestTotals(last) {
+			delta = *last
+			t.markUsageGap()
+		}
 		t.usageGap = t.usageGap || !comparable
 	case last != nil:
 		if t.usageHigh != nil && (*total.Context <= *t.usageHigh || *total.Context-*t.usageHigh < value(last.Context)) {
 			return
 		}
 		delta = *last
-		t.usageGap = true
+		t.usageGap = !(t.fresh && matchesLastRequest(*total, last))
+		t.fresh = false
 	default:
 		return
 	}
@@ -679,6 +732,13 @@ func (t *turnUsage) publishLastRequest(last *tokenCounters) {
 	if t.usage == nil && last != nil {
 		t.publish(intervalConsumption(*last), "last_request")
 	}
+}
+
+func validRequestTotals(last *tokenCounters) bool {
+	if last == nil || last.Context == nil || last.Input == nil || last.Output == nil || *last.Output < 0 || *last.Output > *last.Context || *last.Input != *last.Context-*last.Output {
+		return false
+	}
+	return intervalConsumption(*last).InputTokens != nil
 }
 
 func matchesLastRequest(delta tokenCounters, last *tokenCounters) bool {
@@ -707,11 +767,17 @@ func (t *turnUsage) publish(counters acpmeta.ModelUsage, coverage string) {
 func (c *Client) syncUsageLocked(t *turn, publish bool) {
 	t.outcome.ContextUsage = t.contextUsage
 	t.outcome.Turn.Usage = t.usage
-	if !publish || t.usage == nil {
+	if t.usage != nil {
+		t.usage.ContextKnown = t.contextUsage.UsedTokens != nil && t.contextUsage.WindowTokens != nil
+	}
+	if !publish || t.usage == nil && (t.contextUsage.UsedTokens == nil || t.contextUsage.WindowTokens == nil) {
 		return
 	}
 
-	update := &acp.SessionUsageUpdate{Meta: acpmeta.WithTurnUsage(nil, *t.usage)}
+	update := &acp.SessionUsageUpdate{SessionUpdate: "usage_update"}
+	if t.usage != nil {
+		update.Meta = acpmeta.WithTurnUsage(nil, *t.usage)
+	}
 	used, window := t.contextUsage.UsedTokens, t.contextUsage.WindowTokens
 	if used != nil && window != nil && *used <= math.MaxInt && *window <= math.MaxInt {
 		update.Used, update.Size = int(*used), int(*window)

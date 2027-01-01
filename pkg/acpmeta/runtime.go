@@ -83,6 +83,8 @@ type CompactResponse struct {
 	TurnID string `json:"turn_id,omitempty"`
 	// Status is the native terminal status.
 	Status string `json:"status"`
+	// Compaction preserves measured sizes for an explicit command.
+	Compaction *ContextCompaction `json:"compaction,omitempty"`
 	// Meta carries invocation identity and other evidence observed during compaction.
 	Meta map[string]any `json:"_meta,omitempty"`
 }

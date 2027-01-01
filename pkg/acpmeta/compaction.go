@@ -4,8 +4,16 @@ import acp "github.com/JieWaZi/acp-go-sdk"
 
 const compactionKey = "acp-go/context-compaction"
 
-// ContextCompaction marks a confirmed boundary. Zero means the size was not reported.
+const (
+	CompactionRunning   = "in_progress"
+	CompactionFailed    = "failed"
+	CompactionCancelled = "cancelled"
+)
+
+// ContextCompaction carries a native transition. Empty status means confirmed completion.
 type ContextCompaction struct {
+	// Status distinguishes progress and unsuccessful endings from a completed boundary.
+	Status string `json:"status,omitempty"`
 	// TokensBefore is context occupancy before summarization.
 	TokensBefore int64 `json:"tokensBefore,omitempty"`
 	// TokensAfter is context occupancy after summarization.
@@ -15,6 +23,9 @@ type ContextCompaction struct {
 // Notification carries no summary or prompt text and does not synthesize a tool.
 func (c ContextCompaction) Notification(id acp.SessionId) acp.SessionNotification {
 	fields := map[string]any{}
+	if c.Status != "" {
+		fields["status"] = c.Status
+	}
 	if c.TokensBefore > 0 {
 		fields["tokensBefore"] = c.TokensBefore
 	}
@@ -24,13 +35,19 @@ func (c ContextCompaction) Notification(id acp.SessionId) acp.SessionNotificatio
 	return acp.SessionNotification{SessionId: id, Meta: map[string]any{compactionKey: fields}, Update: acp.SessionUpdate{SessionInfoUpdate: &acp.SessionSessionInfoUpdate{SessionUpdate: "session_info_update"}}}
 }
 
-// ReadContextCompaction decodes a confirmed boundary on an adapter observation.
+// ReadContextCompaction decodes a scoped transition without summary content.
 func ReadContextCompaction(note acp.SessionNotification) (ContextCompaction, bool) {
 	fields, ok := note.Meta[compactionKey].(map[string]any)
 	if !ok || note.Update.SessionInfoUpdate == nil {
 		return ContextCompaction{}, false
 	}
+	status, _ := fields["status"].(string)
+	switch status {
+	case "", CompactionRunning, CompactionFailed, CompactionCancelled:
+	default:
+		return ContextCompaction{}, false
+	}
 	before, _ := usageInteger(fields["tokensBefore"])
 	after, _ := usageInteger(fields["tokensAfter"])
-	return ContextCompaction{TokensBefore: before, TokensAfter: after}, true
+	return ContextCompaction{Status: status, TokensBefore: before, TokensAfter: after}, true
 }

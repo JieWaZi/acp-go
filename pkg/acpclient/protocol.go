@@ -43,6 +43,10 @@ type Protocol struct {
 	NormalizeTool func(*acp.SessionUpdate)
 	// NormalizeUsage decodes auxiliary observations and corrects fields with different native meanings.
 	NormalizeUsage func(*acp.SessionUsageUpdate) *acpmeta.UsageObservation
+	// WorkingWindow converts a model ceiling into the CLI's effective context budget.
+	WorkingWindow func(model string, reported int64) int64
+	// StaleCompactionUsage suppresses pre-compaction readings from the summarization step.
+	StaleCompactionUsage bool
 	// ModelScope is session-scoped unless the native process shares a model.
 	ModelScope ModelScope
 	// LegacyModel describes a version-specific session/set_model mutation contract.

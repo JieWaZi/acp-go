@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -333,11 +334,19 @@ func (s *session) assistantLocked(m *protocol.AssistantMessage) {
 	if inv == nil {
 		return
 	}
+	if inv.model != "" && m.Message.Model != "" && inv.model != m.Message.Model {
+		inv.outcome.ContextUsage = agentclient.ContextUsage{}
+	}
 	inv.model = m.Message.Model
 	if m.Message.Usage != nil {
 		inv.recordUsage(m.Message.ID, m.Message.Model, reportedUsage(*m.Message.Usage))
 	}
+	previous := inv.outcome.ContextUsage
 	s.applyContextLocked(inv, m)
+	if next := inv.outcome.ContextUsage; next.UsedTokens != nil && next.WindowTokens != nil &&
+		(previous.UsedTokens == nil || previous.WindowTokens == nil || *previous.UsedTokens != *next.UsedTokens || *previous.WindowTokens != *next.WindowTokens) {
+		s.sendTurnLocked(inv, usageUpdate(next), nil)
+	}
 	o := &inv.output
 	frame, accepted := o.acceptFrame(m)
 	if !accepted {
@@ -384,6 +393,9 @@ func (s *session) streamLocked(m *protocol.StreamEventMessage) {
 	case "message_start":
 		if e.Message == nil {
 			return
+		}
+		if inv.model != "" && e.Message.Model != "" && inv.model != e.Message.Model {
+			inv.outcome.ContextUsage = agentclient.ContextUsage{}
 		}
 		inv.model = e.Message.Model
 		inv.output.beginRequest(e.Message.ID)
@@ -447,6 +459,20 @@ func (s *session) textLocked(inv *invocation, id, text string, thinking, complet
 }
 
 func (s *session) applyContextLocked(inv *invocation, m protocol.Message) {
+	// Estimate from the latest root request, not the sum of all requests.
+	// Output and reasoning are not inputs to this context reading.
+	if a, ok := m.(*protocol.AssistantMessage); ok {
+		if a.ParentToolUseID != nil || a.AgentID != "" {
+			return
+		}
+		if u := a.Message.Usage; u != nil {
+			n, r, w := u.InputTokens, u.CacheReadInputTokens, u.CacheCreationInputTokens
+			if n >= 0 && r >= 0 && w >= 0 && r <= math.MaxInt64-n && w <= math.MaxInt64-n-r && n+r+w > 0 {
+				inv.outcome.ContextUsage.UsedTokens = acp.Ptr(n + r + w)
+				inv.outcome.ContextUsage.Estimated = true
+			}
+		}
+	}
 	value := decodeOptional[struct {
 		Context *struct {
 			Used   *int64 `json:"total_tokens"`
@@ -456,7 +482,8 @@ func (s *session) applyContextLocked(inv *invocation, m protocol.Message) {
 	if value == nil || value.Context == nil {
 		return
 	}
-	if value.Context.Used != nil && *value.Context.Used >= 0 {
+	if value.Context.Used != nil && *value.Context.Used > 0 {
+		inv.outcome.ContextUsage.Estimated = false
 		inv.outcome.ContextUsage.UsedTokens = value.Context.Used
 	}
 	if value.Context.Window != nil && *value.Context.Window > 0 {

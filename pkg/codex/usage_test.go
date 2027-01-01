@@ -163,3 +163,59 @@ func TestUsageOnlyDecomposesCacheEvidenceWithinSameInterval(t *testing.T) {
 		t.Fatalf("uncached known=%d, cached known=%d, coverage=%s, complete=%t; want uncached known=75, cached known=25", value(got.InputTokens), value(got.CacheReadTokens), got.Coverage, got.Complete)
 	}
 }
+
+func TestContextOnlyRestatementDoesNotStartPaidTurn(t *testing.T) {
+	floor := &tokenCounters{Input: pointer(int64(990)), Read: pointer(int64(900)), Output: pointer(int64(10)), Reasoning: pointer(int64(5)), Context: pointer(int64(1000))}
+	u := turnUsage{previous: &tokenCheckpoint{total: floor}}
+	u.capture(tokenSnapshot{Last: &tokenCounters{Context: pointer(int64(100))}, Total: floor, Window: pointer(int64(400))})
+	if u.usage != nil || value(u.contextUsage.UsedTokens) != 100 {
+		t.Fatalf("context-only restatement became usage %+v", u.usage)
+	}
+	u.capture(tokenSnapshot{Last: &tokenCounters{Context: pointer(int64(0))}, Total: floor})
+	if value(u.contextUsage.UsedTokens) != 100 || value(u.contextUsage.WindowTokens) != 400 {
+		t.Fatal("zero sample erased actual context")
+	}
+}
+
+func TestCodexUnchangedSpendUsesNewestContextOnly(t *testing.T) {
+	var u turnUsage
+	counts := func(n int64) *tokenCounters {
+		return &tokenCounters{Input: pointer(n - 10), Read: pointer(int64(2)), Output: pointer(int64(10)), Reasoning: pointer(int64(3)), Context: pointer(n)}
+	}
+	u.capture(tokenSnapshot{Last: counts(150), Total: counts(150)})
+	u.capture(tokenSnapshot{Last: counts(30), Total: counts(150)})
+	if value(u.usage.InputTokens) != 138 || value(u.usage.OutputTokens) != 10 || value(u.contextUsage.UsedTokens) != 30 {
+		t.Fatal("context was charged")
+	}
+}
+
+func TestFreshThreadAndConfirmedCompactionReset(t *testing.T) {
+	counts := func(n int64) *tokenCounters {
+		return &tokenCounters{Input: pointer(n - 10), Read: pointer(int64(2)), Output: pointer(int64(10)), Reasoning: pointer(int64(3)), Context: pointer(n)}
+	}
+	for _, fresh := range []bool{true, false} {
+		u := turnUsage{fresh: fresh, usageGap: true}
+		u.capture(tokenSnapshot{Last: counts(150), Total: counts(150)})
+		if u.usageGap == fresh {
+			t.Fatalf("fresh=%t gap=%t", fresh, u.usageGap)
+		}
+		u.beginCompaction()
+		u.compactionEnded = true
+		u.capture(tokenSnapshot{Last: counts(30), Total: counts(30)})
+		u.capture(tokenSnapshot{Last: counts(30), Total: counts(30)})
+		if value(u.usage.InputTokens) != 156 || value(u.usage.OutputTokens) != 20 || value(u.usage.CacheReadTokens) != 4 {
+			t.Fatalf("reset counters %+v", u.usage)
+		}
+	}
+}
+
+func TestCodexSpendJumpCountsOnlyAttributedLastRequest(t *testing.T) {
+	counts := func(n int64) *tokenCounters {
+		return &tokenCounters{Input: pointer(n - 10), Read: pointer(int64(2)), Output: pointer(int64(10)), Reasoning: pointer(int64(3)), Context: pointer(n)}
+	}
+	u := turnUsage{previous: &tokenCheckpoint{total: counts(100)}}
+	u.capture(tokenSnapshot{Last: counts(50), Total: counts(1000)})
+	if value(u.usage.InputTokens) != 38 || value(u.usage.OutputTokens) != 10 || !u.usageGap {
+		t.Fatalf("unrelated cumulative spend: %+v", u.usage)
+	}
+}

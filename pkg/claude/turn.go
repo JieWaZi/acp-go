@@ -77,6 +77,8 @@ type invocation struct {
 	opening       nativeOpening
 	compact       bool
 	manualCompact *input
+	// compacting tracks progress for the current root invocation only.
+	compacting bool
 	// boundaries deduplicates root compaction frames within this invocation.
 	boundaries      map[string]bool
 	cancelRequested bool
@@ -704,7 +706,7 @@ func (c *Client) Compact(ctx context.Context, req acpmeta.CompactRequest) (acpme
 		return acpmeta.CompactResponse{}, firstError(r.Receipt.OperationError, errors.New("Claude did not report compaction outcome"))
 	}
 	out := r.Outcome
-	response := acpmeta.CompactResponse{Status: out.Turn.Status, Meta: acpmeta.WithNativeTurn(nil, out.Turn)}
+	response := acpmeta.CompactResponse{Status: out.Turn.Status, Compaction: out.Compaction, Meta: acpmeta.WithNativeTurn(nil, out.Turn)}
 	if out.Turn.NativeTurnID != nil {
 		response.TurnID = *out.Turn.NativeTurnID
 	}

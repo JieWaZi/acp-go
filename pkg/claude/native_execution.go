@@ -2,6 +2,7 @@ package claude
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 
@@ -247,10 +248,37 @@ func (s *session) associateResultLocked(identity protocol.TurnIdentity, gap bool
 	return current, lost
 }
 
-// observeCompactionLocked records manual command evidence at the boundary.
-// Generic status and automatic boundaries have no manual input provenance.
+// observeCompactionLocked keeps root progress separate from manual command evidence.
 func (s *session) observeCompactionLocked(m *protocol.SystemMessage) {
-	if m.Subtype != "compact_boundary" || m.CompactResult == "failed" || m.ParentToolUseID != "" || m.AgentID != "" || (m.SessionID != "" && m.SessionID != string(s.id)) {
+	if m.ParentToolUseID != "" || m.AgentID != "" || (m.SessionID != "" && m.SessionID != string(s.id)) {
+		return
+	}
+	if m.Subtype == "status" || m.CompactResult == "failed" {
+		inv := s.current
+		if inv == nil || inv.compact {
+			return
+		}
+		var status string
+		_ = json.Unmarshal(m.Status, &status)
+		var update acpmeta.ContextCompaction
+		switch {
+		case m.CompactResult == "failed" && inv.compacting:
+			inv.compacting = false
+			update.Status = acpmeta.CompactionFailed
+		case m.CompactResult != "failed" && status == "compacting" && !inv.compacting:
+			inv.compacting = true
+			update.Status = acpmeta.CompactionRunning
+			if used := inv.outcome.ContextUsage.UsedTokens; used != nil {
+				update.TokensBefore = *used
+			}
+		default:
+			return
+		}
+		note := update.Notification(s.id)
+		s.sendTurnLocked(inv, note.Update, note.Meta)
+		return
+	}
+	if m.Subtype != "compact_boundary" {
 		return
 	}
 	if m.CompactMetadata == nil || m.CompactMetadata.Trigger != "manual" {
@@ -262,9 +290,16 @@ func (s *session) observeCompactionLocked(m *protocol.SystemMessage) {
 			inv.boundaries = make(map[string]bool)
 		}
 		inv.boundaries[m.UUID] = true
+		inv.compacting = false
+		inv.outcome.ContextUsage.UsedTokens = nil
+		inv.outcome.ContextUsage.Estimated = false
 		var boundary acpmeta.ContextCompaction
 		if data := m.CompactMetadata; data != nil {
 			boundary.TokensBefore, boundary.TokensAfter = data.PreTokens, data.PostTokens
+			if data.PostTokens > 0 {
+				after := data.PostTokens
+				inv.outcome.ContextUsage.UsedTokens = &after
+			}
 		}
 		note := boundary.Notification(s.id)
 		s.sendTurnLocked(inv, note.Update, note.Meta)
@@ -280,5 +315,6 @@ func (s *session) observeCompactionLocked(m *protocol.SystemMessage) {
 	}
 	if input != nil && input.compact {
 		inv.manualCompact = input
+		inv.outcome.Compaction = &acpmeta.ContextCompaction{TokensBefore: m.CompactMetadata.PreTokens, TokensAfter: m.CompactMetadata.PostTokens}
 	}
 }

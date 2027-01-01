@@ -118,24 +118,61 @@ func (c *Client) receive(frame acp.ReceiveNotification) {
 	if json.Unmarshal(raw.Update, &discriminator) != nil {
 		return
 	}
-	if discriminator.Kind == "compaction_update" && discriminator.Status == "completed" {
+	if discriminator.Kind == "compaction_update" {
+		id, status := discriminator.CompactionID, discriminator.Status
+		if id == "" || len(id) > 512 {
+			return
+		}
+		switch status {
+		case acpmeta.CompactionRunning, "completed", acpmeta.CompactionFailed, acpmeta.CompactionCancelled:
+		default:
+			return
+		}
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		if s := c.sessions[raw.ID]; s != nil && !c.closed {
-			if t := c.turn; t != nil && t.session == s && t.writing && !t.terminal {
-				id := discriminator.CompactionID
-				if t.compactions[id] || len(t.compactions) >= 128 || len(id) > 512 {
-					return
-				}
-				if t.compactions == nil {
-					t.compactions = make(map[string]bool)
-				}
-				t.compactions[id] = true
-				c.enqueueLocked(t.delivery, t.scope, acpmeta.ContextCompaction{}.Notification(s.id), len(frame.Params))
+		s := c.sessions[raw.ID]
+		if s == nil || c.closed {
+			return
+		}
+		t := c.turn
+		if t == nil || t.session != s || !t.writing || t.terminal {
+			if status == "completed" {
+				s.instructionEpoch++
+				s.instructionPrompts = 0
+				s.contextUsed = nil
 			}
+			return
+		}
+		old := t.compactions[id]
+		if old == status || old == "completed" || old == "" && len(t.compactions) >= 128 {
+			return
+		}
+		if t.compactions == nil {
+			t.compactions = make(map[string]string)
+		}
+		t.compactions[id] = status
+		if old == acpmeta.CompactionRunning {
+			t.compacting--
+		}
+		boundary := acpmeta.ContextCompaction{Status: status}
+		switch status {
+		case acpmeta.CompactionRunning:
+			t.compacting++
+			if s.contextUsed != nil {
+				boundary.TokensBefore = *s.contextUsed
+			}
+		case "completed":
+			boundary.Status = ""
 			s.instructionEpoch++
 			s.instructionPrompts = 0
+			s.contextUsed = nil
+			t.contextUsage.UsedTokens = nil
+		default:
+			if old != acpmeta.CompactionRunning {
+				return
+			}
 		}
+		c.enqueueLocked(t.delivery, t.scope, boundary.Notification(s.id), len(frame.Params))
 		return
 	}
 	update := receivedUpdate{sequence: frame.Sequence, size: len(frame.Params), id: raw.ID}
@@ -294,6 +331,18 @@ func (c *Client) foldTurnUpdateLocked(t *turn, update receivedUpdate) {
 		t.associated, t.observedOutput = true, true
 	}
 	if update.usage != nil {
+		if t.compacting > 0 && c.opts.Protocol.StaleCompactionUsage {
+			return
+		}
+		if adjust := c.opts.Protocol.WorkingWindow; adjust != nil && update.usage.Size != nil && *update.usage.Size > 0 {
+			if model := modelOption(t.session.config.options); model != nil {
+				size := adjust(string(model.CurrentValue), *update.usage.Size)
+				update.usage.Size = &size
+				if u.UsageUpdate != nil {
+					u.UsageUpdate.Size = int(size)
+				}
+			}
+		}
 		if used := nonnegative(update.usage.Used); used != nil {
 			if previous := t.session.contextUsed; previous != nil && float64(*used) < float64(*previous)*compactionContextRatio {
 				t.session.instructionEpoch++
@@ -301,6 +350,7 @@ func (c *Client) foldTurnUpdateLocked(t *turn, update receivedUpdate) {
 			}
 			t.session.contextUsed = used
 			t.contextUsage.UsedTokens = used
+			t.contextUsage.Estimated = true
 		}
 		if size := nonnegative(update.usage.Size); size != nil && *size > 0 {
 			t.contextUsage.WindowTokens = size

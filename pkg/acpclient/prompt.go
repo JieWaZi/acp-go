@@ -41,8 +41,10 @@ type turn struct {
 	claimed atomic.Bool
 	// writing starts at the native write gate, before stdout can respond.
 	writing bool
-	// compactions contains completed ACP boundary identities for this prompt only.
-	compactions map[string]bool
+	// compactions tracks bounded, per-prompt progress and completion identities.
+	compactions map[string]string
+	// compacting counts still-running compactions on this prompt.
+	compacting int
 	// writeDone waits for local byte evidence before cancellation.
 	writeDone chan struct{}
 	// write holds the SDK's actual prompt byte receipt.

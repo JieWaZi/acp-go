@@ -465,6 +465,9 @@ func (f *fixture) user(frame fixtureFrame) {
 		for _, frame := range []string{
 			`{"type":"system","subtype":"compact_boundary","uuid":"child","parent_tool_use_id":"task","compact_metadata":{"trigger":"auto"}}`,
 			`{"type":"system","subtype":"compact_boundary","uuid":"failed","compact_result":"failed"}`,
+			`{"type":"system","subtype":"status","status":"compacting","parent_tool_use_id":"child"}`,
+			`{"type":"system","subtype":"status","status":"compacting"}`,
+			`{"type":"system","subtype":"status","status":"compacting"}`,
 			`{"type":"system","subtype":"compact_boundary","uuid":"cmp","compact_metadata":{"trigger":"auto","pre_tokens":900,"post_tokens":120}}`,
 			`{"type":"system","subtype":"compact_boundary","uuid":"cmp","compact_metadata":{"trigger":"auto"}}`,
 		} {

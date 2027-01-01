@@ -151,6 +151,8 @@ type FinalMessage struct {
 
 // ContextUsage is a context snapshot, never invocation consumption.
 type ContextUsage struct {
+	// Estimated distinguishes a request-based estimate from a direct context report.
+	Estimated bool
 	// UsedTokens is unknown when nil.
 	UsedTokens *int64
 	// WindowTokens can be unknown independently of used tokens.
@@ -171,6 +173,8 @@ type NativeOutcome struct {
 	NativeFailure error
 	// FinalMessage reconciles complete text when the provider supplies it.
 	FinalMessage *FinalMessage
+	// Compaction records a confirmed native command result when available.
+	Compaction *acpmeta.ContextCompaction
 	// ContextUsage is independent of billable token consumption.
 	ContextUsage ContextUsage
 	// ObservedOutput indicates execution output was actually observed.
@@ -285,6 +289,7 @@ func (o NativeOutcome) Snapshot() NativeOutcome {
 	}
 	o.StopReason = copyValue(o.StopReason)
 	o.FinalMessage = copyValue(o.FinalMessage)
+	o.Compaction = copyValue(o.Compaction)
 	o.ContextUsage.UsedTokens = copyValue(o.ContextUsage.UsedTokens)
 	o.ContextUsage.WindowTokens = copyValue(o.ContextUsage.WindowTokens)
 	o.Unavailable = slices.Clone(o.Unavailable)

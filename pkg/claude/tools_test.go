@@ -22,7 +22,7 @@ func TestClaudeToolStreamAndResults(t *testing.T) {
 		return nil
 	}}, "tool-projection", nil)
 	result := receive(t, ctx, launchPrompt(t, client, ctx, "edit"))
-	if len(boundaries) != 1 {
+	if len(boundaries) != 2 || (<-boundaries).Status != acpmeta.CompactionRunning {
 		t.Fatalf("compaction count: %d", len(boundaries))
 	}
 	if boundary := <-boundaries; boundary.TokensBefore != 900 || boundary.TokensAfter != 120 {
