@@ -403,6 +403,9 @@ func (d Dashboard) read(ctx context.Context, selection CredentialSelection) (acp
 			return errors.New("Cursor Dashboard transport failed")
 		}
 		defer response.Body.Close()
+		if response.StatusCode == http.StatusTooManyRequests {
+			return acpmeta.NewAccountUsageRateLimit(response.Header.Get("Retry-After"), time.Now())
+		}
 		if response.StatusCode == 401 || response.StatusCode == 403 {
 			return ErrQuotaUnauthorized
 		}

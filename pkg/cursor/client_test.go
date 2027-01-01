@@ -1800,7 +1800,7 @@ func TestNativeTerminalWithoutUsageKeepsBothTurnsUnknown(t *testing.T) {
 	}
 }
 
-func readSplitDashboard(t *testing.T, period string) acpmeta.AccountUsage {
+func readDashboardPeriod(t *testing.T, status int, period string) (acpmeta.AccountUsage, error) {
 	t.Helper()
 	selection := cursor.CredentialSelection{Source: cursor.DefaultLogin, ID: "bound"}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1808,6 +1808,10 @@ func readSplitDashboard(t *testing.T, period string) acpmeta.AccountUsage {
 		case "GetMe":
 			_, _ = io.WriteString(w, `{"userId":1}`)
 		case "GetCurrentPeriodUsage":
+			if status == 429 {
+				w.Header().Set("Retry-After", "600")
+			}
+			w.WriteHeader(status)
 			_, _ = io.WriteString(w, period)
 		case "GetPlanInfo":
 			_, _ = io.WriteString(w, `{"isMerged":false,"planInfo":{"planName":"Pro+"},"nextUpgrade":{"planName":"Ultra"}}`)
@@ -1820,7 +1824,20 @@ func readSplitDashboard(t *testing.T, period string) acpmeta.AccountUsage {
 		return cursor.DashboardCredential{Selection: selection, AccessToken: "selected"}, nil
 	}}
 	client, ctx, _ := candidate(t, "", agentclient.HostCallbacks{}, func(o *cursor.Options) { o.Credential, o.Dashboard = selection, &dashboard })
-	usage, err := client.ReadAccountUsage(ctx)
+	return client.ReadAccountUsage(ctx)
+}
+
+func TestDashboardRateLimitRetainsOnlyBoundSubject(t *testing.T) {
+	u, err := readDashboardPeriod(t, http.StatusTooManyRequests, "private-response")
+	var limit *acpmeta.AccountUsageRateLimit
+	if !errors.As(err, &limit) || limit.RetryAfter != 10*time.Minute || strings.Contains(err.Error(), "private-response") || u.VerifiedSubject != "1" || len(u.Buckets) > 0 {
+		t.Fatalf("rate limit = %+v %v", u, err)
+	}
+}
+
+func readSplitDashboard(t *testing.T, period string) acpmeta.AccountUsage {
+	t.Helper()
+	usage, err := readDashboardPeriod(t, http.StatusOK, period)
 	if err != nil || usage.PlanName == nil || *usage.PlanName != "Pro+" {
 		t.Fatalf("read dashboard: %+v, %v", usage, err)
 	}

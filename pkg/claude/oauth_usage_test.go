@@ -7,8 +7,10 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	acp "github.com/JieWaZi/acp-go-sdk"
+	"github.com/JieWaZi/acp-go/pkg/acpmeta"
 	"github.com/JieWaZi/acp-go/pkg/agentclient"
 	"github.com/JieWaZi/acp-go/pkg/claude"
 )
@@ -87,7 +89,7 @@ func TestClaudeUsageDoesNotReadOAuthOnOtherResponses(t *testing.T) {
 
 func TestClaudeUsageRejectsRedirectAndRedactsErrors(t *testing.T) {
 	const secret = "fixture-secret"
-	for _, mode := range []string{"empty", "token-error", "invalid-header", "redirect", "transport", "unauthorized", "invalid-response", "oversize", "unknown"} {
+	for _, mode := range []string{"empty", "token-error", "invalid-header", "redirect", "transport", "unauthorized", "forbidden", "throttled", "missing-scope", "organization", "invalid-response", "oversize", "unknown"} {
 		t.Run(mode, func(t *testing.T) {
 			calls := 0
 			mockUsage(t, func(r *http.Request) (*http.Response, error) {
@@ -105,6 +107,15 @@ func TestClaudeUsageRejectsRedirectAndRedactsErrors(t *testing.T) {
 					return nil, errors.New(secret)
 				case "unauthorized":
 					status = 401
+				case "throttled":
+					status = 429
+					header.Set("Retry-After", "650")
+				case "forbidden":
+					status = 403
+				case "missing-scope":
+					status, body = 403, `{"error":{"message":"user:profile fixture-secret"}}`
+				case "organization":
+					status, body = 403, `{"error":{"message":"fixture-secret","details":{"error_code":"oauth_not_allowed_for_organization"}}}`
 				case "oversize":
 					body = `{"five_hour":{"utilization":1}}` + strings.Repeat(" ", 1<<20)
 				case "unknown":
@@ -125,12 +136,25 @@ func TestClaudeUsageRejectsRedirectAndRedactsErrors(t *testing.T) {
 					return secret, nil
 				}
 			})
-			_, err := client.ReadAccountUsage(ctx)
+			usage, err := client.ReadAccountUsage(ctx)
+			if mode == "organization" {
+				if err != nil || usage.Available == nil || *usage.Available || len(usage.Buckets) > 0 || calls != 1 {
+					t.Fatalf("organization refusal = %+v %v", usage, err)
+				}
+				return
+			}
 			if err == nil || strings.Contains(err.Error(), secret) {
 				t.Fatalf("unexpected error = %v", err)
 			}
+			var throttle *acpmeta.AccountUsageRateLimit
+			if mode == "throttled" && (!errors.As(err, &throttle) || throttle.RetryAfter != 650*time.Second) {
+				t.Fatalf("lost retry time: %v", err)
+			}
 			var rpc *acp.RequestError
-			if mode == "empty" && (!errors.As(err, &rpc) || rpc.Code != -32601) {
+			if (mode == "unauthorized" || mode == "forbidden") && (!errors.As(err, &rpc) || rpc.Code != -32000) {
+				t.Fatalf("expired login = %v", err)
+			}
+			if (mode == "empty" || mode == "missing-scope") && (!errors.As(err, &rpc) || rpc.Code != -32601) {
 				t.Fatalf("empty credential = %v", err)
 			}
 			noRequest := mode == "empty" || mode == "token-error" || mode == "invalid-header"

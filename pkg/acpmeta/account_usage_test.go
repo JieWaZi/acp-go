@@ -3,8 +3,24 @@ package acpmeta
 import (
 	"encoding/json"
 	"math"
+	"net/http"
 	"testing"
+	"time"
 )
+
+func TestAccountUsageRateLimitRetryAfter(t *testing.T) {
+	now := time.Unix(1800000000, 0).UTC()
+	for raw, want := range map[string]time.Duration{
+		"0": 0, "NaN": 0, "Infinity": 0, "": 0, "bad": 0, "-30": 0, " 0.5 ": 500 * time.Millisecond,
+		"900": 15 * time.Minute, "9999999": 24 * time.Hour,
+		now.Add(2 * time.Hour).Format(http.TimeFormat): 2 * time.Hour,
+		now.Add(-time.Minute).Format(http.TimeFormat):  0,
+	} {
+		if got := NewAccountUsageRateLimit(raw, now); got.RetryAfter != want {
+			t.Errorf("header %q: %v, want %v", raw, got.RetryAfter, want)
+		}
+	}
+}
 
 // TestAccountUsagePreservesFractionAndPresence protects shared quota observations across providers.
 func TestAccountUsagePreservesFractionAndPresence(t *testing.T) {
