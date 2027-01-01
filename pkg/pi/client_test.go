@@ -203,6 +203,93 @@ func TestManagedBridgeKeepsMCPValuesOutOfSource(t *testing.T) {
 	}
 }
 
+func TestMixedContentAndEditPatch(t *testing.T) {
+	raw := json.RawMessage(`[{"type":"text","text":"one"},{"type":"thinking","thinking":"internal","text":"private"},{"type":"toolCall","name":"edit","id":"call"},{"type":"text","text":"two"}]`)
+	if got := messageText(raw); got != "onetwo" || len(messageContent(raw)) != 2 {
+		t.Errorf("mixed message %q", got)
+	}
+	e := &turnEvents{session: &session{id: "session"}, outcome: &agentclient.NativeOutcome{}, tools: make(map[acp.ToolCallId]bool), delivery: make(chan observed, 4)}
+	for _, line := range []string{
+		`{"type":"agent_start"}`,
+		`{"type":"tool_execution_start","toolName":"edit","toolCallId":"edit-1","args":{"path":"code.go"}}`,
+		`{"type":"tool_execution_end","toolName":"edit","toolCallId":"edit-1","result":{"content":[{"type":"text","text":"done"}],"details":{"patch":"@@ -1 +1 @@\n-a\n+b","private":"skip"}}}`,
+	} {
+		if e.apply([]byte(line)) {
+			t.Fatalf("rejected %s", line)
+		}
+	}
+	if len(e.delivery) != 2 {
+		t.Fatalf("got %d updates", len(e.delivery))
+	}
+	<-e.delivery
+	update := (<-e.delivery).notification.Update.ToolCallUpdate
+	fields, _ := update.RawOutput.(map[string]any)
+	if len(fields) != 1 || fields["patch"] != "@@ -1 +1 @@\n-a\n+b" || len(update.Content) != 1 {
+		t.Fatalf("edit result %+v", update)
+	}
+}
+
+func TestPiCompactionCountsAndContext(t *testing.T) {
+	var boundaries []acpmeta.ContextCompaction
+	var live []*acp.SessionUsageUpdate
+	client, ctx, session := fixtureClient(t, agentclient.HostCallbacks{Observe: func(_ context.Context, _ agentclient.Scope, note acp.SessionNotification) error {
+		if b, ok := acpmeta.ReadContextCompaction(note); ok {
+			boundaries = append(boundaries, b)
+		}
+		if u := note.Update.UsageUpdate; u != nil {
+			live = append(live, u)
+		}
+		return nil
+	}})
+	res, err := client.Compact(ctx, acpmeta.CompactRequest{SessionID: string(session.SessionId)})
+	if err != nil || res.Compaction == nil || res.Compaction.TokensBefore != 181 || res.Compaction.TokensAfter != 31 {
+		t.Errorf("manual response: %+v %v", res, err)
+	}
+	for _, prompt := range []string{"auto", "before-start", "cancelled-compact", "failed-compact", "unfinished-compact"} {
+		boundaries, live = nil, nil
+		run, err := client.ReservePrompt(ctx, acp.PromptRequest{SessionId: session.SessionId, Prompt: []acp.ContentBlock{acp.TextBlock(prompt)}}, agentclient.PromptOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := run().Outcome
+		if out == nil || out.Turn.Status != acpmeta.NativeTurnCompleted || out.Turn.Usage == nil || *out.Turn.Usage.InputTokens != 70 {
+			t.Fatalf("invalid settlement %s: %+v", prompt, out)
+		}
+		if len(boundaries) != 2 || boundaries[0].ID == "" || boundaries[0].ID != boundaries[1].ID || boundaries[0].Status != acpmeta.CompactionRunning {
+			t.Errorf("%s: no paired compaction: %+v", prompt, boundaries)
+			continue
+		}
+		end := boundaries[1]
+		switch prompt {
+		case "cancelled-compact", "failed-compact", "unfinished-compact":
+			want := acpmeta.CompactionCancelled
+			if prompt == "failed-compact" || prompt == "unfinished-compact" {
+				want = acpmeta.CompactionFailed
+			}
+			if end.Status != want || end.TokensAfter != 0 {
+				t.Errorf("%s: invented compaction: %+v", prompt, end)
+			}
+		default:
+			if end.Status != "" || end.TokensBefore != 181 || end.TokensAfter != 31 {
+				t.Errorf("%s: missing size: %+v", prompt, end)
+			}
+		}
+		usage := out.ContextUsage
+		if usage.UsedTokens == nil || usage.WindowTokens == nil || *usage.WindowTokens != 200 || len(live) < 2 || live[0].Used != 77 || live[0].Meta[acpmeta.ContextEstimatedKey] != true {
+			t.Errorf("%s: live usage %v, final %+v", prompt, live, usage)
+			continue
+		}
+		last := live[len(live)-1]
+		if prompt == "auto" {
+			if *usage.UsedTokens != 31 || !usage.Estimated || last.Used != 31 || last.Meta[acpmeta.ContextEstimatedKey] != true {
+				t.Errorf("lost compacted estimate: %+v %+v", usage, last)
+			}
+		} else if *usage.UsedTokens != 90 || usage.Estimated || last.Used != 90 || last.Meta[acpmeta.ContextEstimatedKey] == true {
+			t.Errorf("%s: trusted reading lost: %+v", prompt, last)
+		}
+	}
+}
+
 func TestPromptWaitsForSettlementAndReportsOnlyInvocationUsage(t *testing.T) {
 	client, ctx, session := fixtureClient(t, agentclient.HostCallbacks{})
 	for _, tc := range []struct {
@@ -699,7 +786,7 @@ func TestPiRPCFixture(t *testing.T) {
 		}
 		sessionFile, sessionID = existing, item.ID
 	}
-	model := map[string]any{"provider": "test", "id": "alpha", "name": "Alpha"}
+	model := map[string]any{"provider": "test", "id": "alpha", "name": "Alpha", "contextWindow": 200}
 	beta := map[string]any{"provider": "other", "id": "lab/beta", "name": "Beta"}
 	level := "off"
 	if !containsArg("--no-session") && argValue("--session") == "" {
@@ -724,6 +811,8 @@ func TestPiRPCFixture(t *testing.T) {
 		event("extension_ui_request", map[string]any{"method": "setStatus", "statusKey": "acp-go.extension-ready", "statusText": "ready"})
 	}
 	cleared, legacy := false, false
+	var contextTokens any = 90
+	compactResult := map[string]any{"tokensBefore": 181, "estimatedTokensAfter": 31, "summary": "private"}
 	latePromptID := ""
 	pendingBurst, pendingCancellation := false, false
 	scan := bufio.NewScanner(os.Stdin)
@@ -757,8 +846,10 @@ func TestPiRPCFixture(t *testing.T) {
 		case "set_thinking_level":
 			level = request["level"].(string)
 			respond(true, nil)
+		case "compact":
+			respond(true, compactResult)
 		case "get_session_stats":
-			respond(true, map[string]any{"tokens": map[string]any{"input": 9999}, "contextUsage": map[string]any{"tokens": 90, "contextWindow": 200}})
+			respond(true, map[string]any{"tokens": map[string]any{"input": 9999}, "contextUsage": map[string]any{"tokens": contextTokens, "contextWindow": 200}})
 		case "get_commands":
 			respond(true, map[string]any{"commands": []any{}})
 		case "clone":
@@ -786,6 +877,38 @@ func TestPiRPCFixture(t *testing.T) {
 			respond(true, nil)
 		case "prompt":
 			prompt := request["message"].(string)
+			if prompt == "auto" || prompt == "before-start" || prompt == "cancelled-compact" || prompt == "failed-compact" || prompt == "unfinished-compact" {
+				contextTokens = 90
+				respond(true, map[string]any{"disposition": "started"})
+				compact := func(prefix string) {
+					event(prefix+"compaction_start", nil)
+					if prompt == "unfinished-compact" {
+						return
+					}
+					switch prompt {
+					case "cancelled-compact":
+						event(prefix+"compaction_end", map[string]any{"aborted": true})
+					case "failed-compact":
+						event(prefix+"compaction_end", map[string]any{"errorMessage": "failed"})
+					default:
+						event(prefix+"compaction_end", map[string]any{"result": compactResult, "aborted": false})
+					}
+				}
+				if prompt == "before-start" {
+					compact("")
+				}
+				event("agent_start", nil)
+				event("message_end", map[string]any{"message": map[string]any{"role": "assistant", "provider": "test", "model": "alpha", "stopReason": "stop", "content": "answer", "usage": map[string]any{"input": 70, "output": 2, "cacheRead": 5, "cacheWrite": 2}}})
+				event("agent_end", nil)
+				if prompt != "before-start" {
+					compact("auto_")
+				}
+				if prompt == "auto" {
+					contextTokens = nil
+				}
+				event("agent_settled", map[string]any{"aborted": false})
+				continue
+			}
 			if latePromptID != "" {
 				event("response", map[string]any{"id": latePromptID, "command": "prompt", "success": true, "data": map[string]any{"disposition": "handled"}})
 				message("late previous invocation", "stop", 500)

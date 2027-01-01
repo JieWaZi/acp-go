@@ -40,13 +40,25 @@ type Protocol struct {
 	BlockUntypedExtensions bool
 	// ReadPromptEvidence interprets provider-specific input, turn identity and failure fields.
 	ReadPromptEvidence func(acp.StopReason, string, map[string]any) PromptEvidence
+	// ToolName maps the native tool identifier omitted by the standard SDK.
+	ToolName func(string) string
 	// NormalizeTool adapts a private copy of a tool observation before host delivery.
 	// Permission requests and native routing identities stay on the original wire contract.
 	NormalizeTool func(*acp.SessionUpdate)
 	// NormalizeUsage decodes auxiliary observations and corrects fields with different native meanings.
 	NormalizeUsage func(*acp.SessionUsageUpdate) *acpmeta.UsageObservation
+	// Context reads native context reports separate from the prompt ledger.
+	Context ContextReports
 	// WorkingWindow converts a model ceiling into the CLI's effective context budget.
 	WorkingWindow func(model string, reported int64) int64
+	// CompactCommand enables the manual command on a verified provider version.
+	CompactCommand func(version string) bool
+	// SilentCompaction validates native receipts for controls with no explicit marker.
+	SilentCompaction func(version string, usage *PromptUsageCounters) bool
+	// ReadCompaction recognizes a provider's private progress or outcome marker.
+	ReadCompaction func(acp.SessionUpdate, json.RawMessage) (acpmeta.ContextCompaction, bool)
+	// PostPromptReports identifies verified peers that send context after end_turn.
+	PostPromptReports func(version string) bool
 	// StaleCompactionUsage suppresses pre-compaction readings from the summarization step.
 	StaleCompactionUsage bool
 	// ModelScope is session-scoped unless the native process shares a model.
@@ -178,6 +190,7 @@ const (
 	TextAnswer TextClass = iota
 	TextNoise
 	TextAuthenticationLost
+	TextProviderFailure
 )
 
 // RestoreRecovery describes the safe next step after a recognized peer refusal.

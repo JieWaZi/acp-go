@@ -20,6 +20,10 @@ const (
 
 // session is a single confirmed native session generation.
 type session struct {
+	// commandsReady closes on the first list sent by command-capable agents.
+	commandsReady chan struct{}
+	// compactCommand is true only while the current session advertises compact.
+	compactCommand bool
 	// skills is nil until a typed command list is observed on this generation.
 	skills []skillcatalog.Skill
 	// id becomes known only after an exact native binding.
@@ -50,6 +54,12 @@ type session struct {
 	instructionEpoch uint64
 	// contextUsed is the last native context usage for refresh decisions.
 	contextUsed *int64
+	// contextWindow retains the last reported context limit for this model.
+	contextWindow *int64
+	// responded marks the first completed model response on this generation.
+	responded bool
+	// liveContext prevents falling back to billing after a live sample.
+	liveContext bool
 }
 
 // opening keeps pre-response evidence separate from confirmed sessions.
@@ -239,6 +249,9 @@ func (c *Client) open(ctx context.Context, request setupRequest) (acp.NewSession
 	p := &opening{session: &session{id: request.id, cwd: request.cwd, usage: usageCounter{fresh: request.method == acp.AgentMethodSessionNew}}, source: request.source, replay: request.method == acp.AgentMethodSessionLoad,
 		continuation: request.continuation, delivery: newDelivery(op)}
 	p.session.mcpDirectory = mcpDirectory
+	if c.opts.Protocol.CompactCommand != nil {
+		p.session.commandsReady = make(chan struct{})
+	}
 	c.mu.Lock()
 	p.previous = c.sessions[request.id]
 	for _, server := range request.servers {

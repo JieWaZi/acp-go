@@ -93,7 +93,13 @@ func NewClient(ctx context.Context, options Options, host agentclient.HostCallba
 	args := []string{"acp"}
 	switch options.Provider {
 	case Antigravity:
+		protocol.ToolName = antigravityToolName
 		protocol.NormalizeTool = normalizeAntigravityTool
+		protocol.NormalizeUsage = antigravityLiveUsage
+		protocol.ReadPromptUsage = antigravityPromptUsage
+		protocol.ClassifyText = antigravityText
+		protocol.SilentCompaction = antigravitySilentCompaction
+		protocol.CompactCommand = func(string) bool { return true }
 		protocol.StaleCompactionUsage = true
 		if !slices.ContainsFunc(environment, func(v string) bool {
 			raw, ok := strings.CutPrefix(v, "AGY_CLI_AUTO_COMPACT_OVERRIDE=")
@@ -124,6 +130,10 @@ func NewClient(ctx context.Context, options Options, host agentclient.HostCallba
 			args = append(args, "--add-dir", dir)
 		}
 	case Kimi:
+		protocol.NormalizeTool = normalizeKimiTool
+		protocol.ReadCompaction = kimiCompaction
+		protocol.CompactCommand = func(version string) bool { return version == kimiBackgroundVersion }
+		protocol.PostPromptReports = func(version string) bool { return version == kimiBackgroundVersion }
 		protocol.OpeningMode = acp.SessionModeId(policy)
 		if policy == "full-access" {
 			protocol.OpeningMode = "yolo"
@@ -135,9 +145,9 @@ func NewClient(ctx context.Context, options Options, host agentclient.HostCallba
 			return captureKimiJournal(ctx, scope, home, pythonHome)
 		}
 		protocol.ForkAllowed = func(response acp.InitializeResponse) bool {
-			// The fixed 2.0.2 contract returns the new native ID and supports cleanup.
+			// Verified releases return a separate native ID and support child cleanup.
 			return response.AgentInfo != nil &&
-				response.AgentInfo.Version == kimiWireVersion &&
+				(response.AgentInfo.Version == kimiWireVersion || response.AgentInfo.Version == kimiBackgroundVersion) &&
 				response.AgentCapabilities.SessionCapabilities.Close != nil
 		}
 		protocol.Authentication = acpclient.Authentication{Method: "login", RetireOnLogout: true}
@@ -172,6 +182,9 @@ func NewClient(ctx context.Context, options Options, host agentclient.HostCallba
 			args = append(args, "--approval-mode", "default")
 		}
 	case Grok:
+		protocol.NormalizeTool = normalizeGrokTool
+		protocol.Context = grokContext{}
+		protocol.StaleCompactionUsage = true
 		protocol.ReadNativeVersion = func(response acp.InitializeResponse) string {
 			version, _ := response.Meta["agentVersion"].(string)
 			return version
@@ -200,6 +213,9 @@ func NewClient(ctx context.Context, options Options, host agentclient.HostCallba
 			meta["yoloMode"] = policy == "full-access"
 		}
 	case OpenCode:
+		protocol.NormalizeTool = normalizeOpenCodeTool
+		protocol.ReadCompaction = openCodeCompaction
+		protocol.CompactCommand = func(string) bool { return true }
 		if policy == "auto" {
 			return nil, errors.New("OpenCode has no native automatic risk review mode")
 		}

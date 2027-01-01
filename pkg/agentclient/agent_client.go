@@ -248,6 +248,17 @@ type CompactingClient interface {
 	Compact(context.Context, acpmeta.CompactRequest) (acpmeta.CompactResponse, error)
 }
 
+// Compactor returns a negotiated control when the adapter is shared by
+// multiple CLI profiles, or the dedicated adapter's native implementation.
+func Compactor(client Client) (CompactingClient, bool) {
+	if provider, ok := client.(interface{ SessionCompactor() CompactingClient }); ok {
+		control := provider.SessionCompactor()
+		return control, control != nil
+	}
+	control, ok := client.(CompactingClient)
+	return control, ok
+}
+
 // Snapshot isolates mutable result values from another consumer of the owner.
 func (r PromptResult) Snapshot() PromptResult {
 	r.Receipt.Input = r.Receipt.Input.Snapshot()

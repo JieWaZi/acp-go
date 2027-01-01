@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -113,6 +114,34 @@ type nativeMessage struct {
 	Usage *nativeCounters `json:"usage"`
 }
 
+// nativeResult keeps only public tool content and compaction counters. The
+// summary and the preserved transcript stay in Pi's session.
+type nativeResult struct {
+	// Content holds tool output blocks.
+	Content json.RawMessage `json:"content"`
+	// Details is inspected only for the edit tool's unified patch.
+	Details json.RawMessage `json:"details"`
+	// Before is the number of tokens before compaction.
+	Before json.RawMessage `json:"tokensBefore"`
+	// After is Pi's estimate computed over the compacted messages.
+	After json.RawMessage `json:"estimatedTokensAfter"`
+}
+
+func (r *nativeResult) compaction() *acpmeta.ContextCompaction {
+	if r == nil {
+		return nil
+	}
+	count := func(raw json.RawMessage) int64 {
+		var n int64
+		if json.Unmarshal(raw, &n) != nil || n < 0 || n > 1<<53-1 {
+			return 0
+		}
+		return n
+	}
+	after := count(r.After)
+	return &acpmeta.ContextCompaction{TokensBefore: count(r.Before), TokensAfter: after, EstimatedAfter: after > 0}
+}
+
 type nativeEvent struct {
 	// Type selects the native event shape.
 	Type string `json:"type"`
@@ -133,11 +162,12 @@ type nativeEvent struct {
 	ToolName string `json:"toolName"`
 	// Args contains the native tool parameters.
 	Args json.RawMessage `json:"args"`
-	// Result holds final tool output.
-	Result struct {
-		// Content contains the native output blocks.
-		Content json.RawMessage
-	} `json:"result"`
+	// Result is present for tool results and successful compactions.
+	Result *nativeResult `json:"result"`
+	// ErrorMessage is set when compaction fails.
+	ErrorMessage string `json:"errorMessage"`
+	// WillRetry indicates a fresh model attempt after compaction.
+	WillRetry bool `json:"willRetry"`
 	// PartialResult holds an in-progress tool snapshot.
 	PartialResult struct {
 		// Content contains the native output blocks.
@@ -176,6 +206,8 @@ type turnEvents struct {
 	failure error
 	// extensionError is an extension fault independent of model retries.
 	extensionError error
+	// compacting correlates one start/end pair across automatic retries.
+	compacting string
 	// counters aggregates measured components over the invocation.
 	counters tokenTotals
 	// modelCounters partitions the same counters by native model.
@@ -230,13 +262,17 @@ func newTurnEvents(s *session, t *invocation, o *agentclient.NativeOutcome, inpu
 }
 
 func (e *turnEvents) observe(update acp.SessionUpdate, bytes int) {
+	e.notify(acp.SessionNotification{SessionId: e.session.id, Update: update}, bytes)
+}
+
+func (e *turnEvents) notify(note acp.SessionNotification, bytes int) {
 	if e.delivery == nil || e.deliveryFailure != nil {
 		return
 	}
 	size := int64(bytes)
 	if e.deliveryBytes.Add(size) <= maxRecord {
 		select {
-		case e.delivery <- observed{notification: acp.SessionNotification{SessionId: e.session.id, Update: update}, bytes: size}:
+		case e.delivery <- observed{notification: note, bytes: size}:
 			return
 		default:
 		}
@@ -253,6 +289,18 @@ func (e *turnEvents) apply(line []byte) bool {
 		return true
 	}
 	switch event.Type {
+	case "compaction_start", "auto_compaction_start":
+		// Pi may compact the prompt before emitting agent_start.
+		if e.compacting == "" {
+			e.compacting = newID()
+			boundary := acpmeta.ContextCompaction{ID: e.compacting, Status: acpmeta.CompactionRunning}
+			if used := e.outcome.ContextUsage.UsedTokens; used != nil {
+				boundary.TokensBefore = *used
+			}
+			e.notify(boundary.Notification(e.session.id), len(line))
+		}
+	case "compaction_end", "auto_compaction_end":
+		e.endCompaction(event, len(line))
 	case "agent_start":
 		e.started = true
 		e.outcome.Turn.Origin = acpmeta.NativeTurnOriginHost
@@ -280,6 +328,62 @@ func (e *turnEvents) apply(line []byte) bool {
 	return false
 }
 
+func (e *turnEvents) endCompaction(event nativeEvent, size int) {
+	boundary := acpmeta.ContextCompaction{Status: acpmeta.CompactionCancelled}
+	switch {
+	case event.Aborted != nil && *event.Aborted:
+	case event.ErrorMessage != "":
+		boundary.Status = acpmeta.CompactionFailed
+	case event.Result != nil:
+		boundary = *event.Result.compaction()
+		// The last model message predates compaction. Only a fresh request
+		// or get_session_stats may replace the new estimate.
+		usage := &e.outcome.ContextUsage
+		usage.UsedTokens = nil
+		usage.Estimated = boundary.EstimatedAfter
+		if boundary.TokensAfter > 0 {
+			usage.UsedTokens = pointer(boundary.TokensAfter)
+		}
+		if event.WillRetry {
+			e.failure = nil
+		}
+	}
+	if e.compacting == "" && boundary.Status != "" {
+		return
+	}
+	boundary.ID = e.compacting
+	if boundary.ID == "" {
+		boundary.ID = newID()
+	}
+	e.compacting = ""
+	e.notify(boundary.Notification(e.session.id), size)
+}
+
+// observeContext estimates current occupancy from one complete model request.
+// The invocation counters accumulate independently, including tool-loop steps.
+func (e *turnEvents) observeContext(msg nativeMessage) {
+	u := msg.Usage
+	if u == nil || u.Output == nil || *u.Output < 0 || msg.StopReason == "error" || msg.StopReason == "aborted" || e.compacting != "" {
+		return
+	}
+	var total int64
+	// Generated output belongs to the invocation ledger, not this input estimate.
+	for _, count := range []*int64{u.Input, u.CacheRead, u.CacheWrite} {
+		if count == nil || *count < 0 || *count > 1<<53-1-total {
+			return
+		}
+		total += *count
+	}
+	if total == 0 {
+		return
+	}
+	e.outcome.ContextUsage = agentclient.ContextUsage{UsedTokens: pointer(total), Estimated: true}
+	if window := e.session.contextWindow; window > 0 && window <= math.MaxInt && total <= math.MaxInt {
+		e.outcome.ContextUsage.WindowTokens = pointer(window)
+		e.observe(acp.SessionUpdate{UsageUpdate: &acp.SessionUsageUpdate{Meta: map[string]any{acpmeta.ContextEstimatedKey: true}, Used: int(total), Size: int(window)}}, 0)
+	}
+}
+
 func (e *turnEvents) output(event nativeEvent, size int) {
 	switch event.Type {
 	case "message_start":
@@ -301,6 +405,7 @@ func (e *turnEvents) output(event nativeEvent, size int) {
 			return
 		}
 		e.recordUsage(msg)
+		e.observeContext(msg)
 		e.lastStop = msg.StopReason
 		e.failure = nil
 		if msg.StopReason == "error" {
@@ -331,7 +436,10 @@ func (e *turnEvents) output(event nativeEvent, size int) {
 		if event.Type == "tool_execution_end" {
 			delete(e.tools, event.ToolID)
 			status = acp.ToolCallStatusCompleted
-			content = event.Result.Content
+			content = nil
+			if event.Result != nil {
+				content = event.Result.Content
+			}
 			if event.IsError {
 				status = acp.ToolCallStatusFailed
 			}
@@ -340,7 +448,17 @@ func (e *turnEvents) output(event nativeEvent, size int) {
 		for _, block := range messageContent(content) {
 			blocks = append(blocks, acp.ToolContent(block))
 		}
-		e.observe(acp.UpdateToolCall(event.ToolID, acp.WithUpdateStatus(status), acp.WithUpdateContent(blocks)), size)
+		update := acp.UpdateToolCall(event.ToolID, acp.WithUpdateStatus(status), acp.WithUpdateContent(blocks))
+		if status == acp.ToolCallStatusCompleted && event.ToolName == "edit" && event.Result != nil {
+			var detail struct {
+				// Patch is the unified diff confirmed by Pi for this edit.
+				Patch string `json:"patch"`
+			}
+			if json.Unmarshal(event.Result.Details, &detail) == nil && detail.Patch != "" {
+				update.ToolCallUpdate.RawOutput = map[string]any{"patch": detail.Patch}
+			}
+		}
+		e.observe(update, size)
 	case "extension_ui_request":
 		if event.StatusKey != "acp-go.permission-review" {
 			return
@@ -404,6 +522,14 @@ func (e *turnEvents) settle(event nativeEvent) {
 
 func (e *turnEvents) finish() {
 	o := e.outcome
+	if e.compacting != "" {
+		b := acpmeta.ContextCompaction{ID: e.compacting, Status: acpmeta.CompactionFailed}
+		if o.Turn.Status == acpmeta.NativeTurnCancelled {
+			b.Status = acpmeta.CompactionCancelled
+		}
+		e.notify(b.Notification(e.session.id), 0)
+		e.compacting = ""
+	}
 	if o.Turn.Status != "" {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(e.invocation.ctx), time.Second)
 		var stats struct {
@@ -416,15 +542,24 @@ func (e *turnEvents) finish() {
 			} `json:"contextUsage"`
 		}
 		if e.session.rpc.call(ctx, "get_session_stats", nil, &stats) == nil {
-			o.ContextUsage = agentclient.ContextUsage{UsedTokens: nonnegative(stats.Context.Used), WindowTokens: nonnegative(stats.Context.Window)}
+			if used := nonnegative(stats.Context.Used); used != nil {
+				o.ContextUsage.UsedTokens = used
+				o.ContextUsage.Estimated = false
+			}
+			if window := nonnegative(stats.Context.Window); window != nil && *window > 0 {
+				o.ContextUsage.WindowTokens = window
+			}
 		}
 		cancel()
 	}
 	o.Turn.Usage = e.usage()
 	if used, window := o.ContextUsage.UsedTokens, o.ContextUsage.WindowTokens; used != nil && window != nil && *window > 0 && *window <= math.MaxInt && *used <= math.MaxInt {
 		var meta map[string]any
+		if o.ContextUsage.Estimated {
+			meta = map[string]any{acpmeta.ContextEstimatedKey: true}
+		}
 		if o.Turn.Usage != nil {
-			meta = acpmeta.WithTurnUsage(nil, *o.Turn.Usage)
+			meta = acpmeta.WithTurnUsage(meta, *o.Turn.Usage)
 		}
 		e.observe(acp.SessionUpdate{UsageUpdate: &acp.SessionUsageUpdate{Meta: meta, Used: int(*used), Size: int(*window)}}, 0)
 	}
@@ -459,16 +594,18 @@ func messageContent(raw json.RawMessage) []acp.ContentBlock {
 	}
 	var blocks []acp.ContentBlock
 	if json.Unmarshal(raw, &blocks) == nil {
-		return blocks
+		// The SDK can decode unknown Pi blocks as text via its union fallback.
+		return slices.DeleteFunc(blocks, func(b acp.ContentBlock) bool { return b.Text != nil && b.Text.Type != "text" })
 	}
-	// Pi includes thinking and tool-call blocks among ACP text and image blocks.
+	// Discard a partially decoded prefix before filtering Pi-only blocks.
+	blocks = nil
 	var entries []json.RawMessage
 	if json.Unmarshal(raw, &entries) != nil {
 		return nil
 	}
 	for _, entry := range entries {
 		var block acp.ContentBlock
-		if json.Unmarshal(entry, &block) == nil && (block.Text != nil || block.Image != nil) {
+		if json.Unmarshal(entry, &block) == nil && (block.Text != nil && block.Text.Type == "text" || block.Image != nil && block.Image.Type == "image") {
 			blocks = append(blocks, block)
 		}
 	}

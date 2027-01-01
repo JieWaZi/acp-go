@@ -839,6 +839,124 @@ func TestAntigravityNativeSession(t *testing.T) {
 	}
 }
 
+// replayUpdates drives the published adapter with wire-shaped native notifications.
+func replayUpdates(t *testing.T, provider standardacp.Provider, updates string) ([]acp.SessionUpdate, *agentclient.NativeOutcome) {
+	t.Helper()
+	notes, outcome := replayNotifications(t, provider, updates)
+	received := make([]acp.SessionUpdate, len(notes))
+	for i, note := range notes {
+		received[i] = note.Update
+	}
+	return received, outcome
+}
+
+func replayNotifications(t *testing.T, provider standardacp.Provider, updates string) ([]acp.SessionNotification, *agentclient.NativeOutcome) {
+	t.Helper()
+	t.Setenv("STANDARD_ACP_UPDATES", updates)
+	cwd := t.TempDir()
+	var received []acp.SessionNotification
+	client, ctx := newFixtureClient(t, provider, cwd, agentclient.HostCallbacks{
+		Observe: func(_ context.Context, scope agentclient.Scope, note acp.SessionNotification) error {
+			if scope.HostInvocationID == "replay" {
+				received = append(received, note)
+			}
+			return nil
+		},
+	})
+	if _, err := client.Initialize(ctx, acp.InitializeRequest{ProtocolVersion: 1}); err != nil {
+		t.Fatal(err)
+	}
+	session, err := client.NewSession(ctx, acp.NewSessionRequest{Cwd: cwd})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := reserve(t, ctx, client, session.SessionId, "replay")()
+	if result.Outcome == nil || result.Outcome.NativeFailure != nil || result.Receipt.OperationError != nil {
+		t.Fatalf("replay: %+v %+v", result.Outcome, result.Receipt)
+	}
+	return received, result.Outcome
+}
+
+func TestCommandStatusUsesTerminalEvidence(t *testing.T) {
+	for _, provider := range []standardacp.Provider{standardacp.OpenCode, standardacp.Grok, standardacp.Antigravity} {
+		t.Run(string(provider), func(t *testing.T) {
+			raw := map[standardacp.Provider]string{
+				standardacp.OpenCode:    `{"metadata":{"exit":7,"output":"error","trace":"keep"}}`,
+				standardacp.Grok:        `{"type":"Bash","exit_code":7,"stdout":"error"}`,
+				standardacp.Antigravity: `{"combined_output":"error","exit_code":7}`,
+			}[provider]
+			got, _ := replayUpdates(t, provider, `[
+    {"sessionUpdate":"tool_call","toolCallId":"a","title":"Bash","kind":"execute","status":"in_progress","rawOutput":`+raw+`},
+    {"sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed","rawOutput":`+raw+`},
+    {"sessionUpdate":"tool_call","toolCallId":"b","title":"Bash","kind":"execute","status":"completed","rawOutput":`+raw+`},
+    {"sessionUpdate":"tool_call_update","toolCallId":"b","status":"completed","rawOutput":{"exitCode":0,"metadata":{"exit":9}}},
+    {"sessionUpdate":"tool_call_update","toolCallId":"c","status":"completed","rawOutput":{"exitCode":0.5}},
+    {"sessionUpdate":"tool_call_update","toolCallId":"d","status":"failed","rawOutput":{"exitCode":0}}
+   ]`)
+			if len(got) != 6 || got[0].ToolCall.Status != acp.ToolCallStatusInProgress || *got[1].ToolCallUpdate.Status != acp.ToolCallStatusFailed ||
+				got[2].ToolCall.Status != acp.ToolCallStatusFailed || *got[3].ToolCallUpdate.Status != acp.ToolCallStatusCompleted ||
+				*got[4].ToolCallUpdate.Status != acp.ToolCallStatusCompleted || *got[5].ToolCallUpdate.Status != acp.ToolCallStatusFailed {
+				raw, _ := json.Marshal(got)
+				t.Fatalf("incorrect command state: %s", raw)
+			}
+			out := got[1].ToolCallUpdate.RawOutput.(map[string]any)
+			if out["stdout"] != "error" || out["exitCode"] != float64(7) {
+				t.Errorf("missing command fields: %+v", out)
+			}
+			if provider == standardacp.OpenCode {
+				meta := out["metadata"].(map[string]any)
+				if meta["trace"] != "keep" || meta["output"] != nil {
+					t.Errorf("lost unrelated metadata or duplicated output: %+v", meta)
+				}
+			}
+		})
+	}
+}
+
+func TestLiveToolDistinguishesExplicitClear(t *testing.T) {
+	updates, _ := replayUpdates(t, standardacp.OpenCode, `[
+		{"sessionUpdate":"tool_call","toolCallId":"x","title":"Read","status":"in_progress","locations":[{"path":"a"}]},
+		{"sessionUpdate":"tool_call_update","toolCallId":"x","status":"in_progress"},
+		{"sessionUpdate":"tool_call_update","toolCallId":"x","status":"completed","locations":[],"content":[]}]`)
+	if len(updates) != 3 || updates[1].ToolCallUpdate.Locations != nil || updates[1].ToolCallUpdate.Content != nil ||
+		updates[2].ToolCallUpdate.Locations == nil || updates[2].ToolCallUpdate.Content == nil {
+		t.Fatal("live tool update lost the distinction between absent and empty lists")
+	}
+}
+
+func TestGrokNativeToolIdentity(t *testing.T) {
+	got, _ := replayUpdates(t, standardacp.Grok, `[
+	{"sessionUpdate":"tool_call","toolCallId":"a","title":"Searching…","kind":"search","rawInput":{"query":"ACP"},"_meta":{"x.ai/tool":{"name":"web_search"}}},
+	{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed","_meta":{"x.ai/tool":{"name":"web_search"}}}]`)
+	if len(got) != 2 || got[0].ToolCall.Title != "Searching…" || got[0].ToolCall.Meta["acp-go/tool-name"] != "web_search" || got[1].ToolCallUpdate.Meta["acp-go/tool-name"] != "web_search" {
+		t.Fatalf("lost provider identity: %+v", got)
+	}
+}
+
+func TestKimiArgumentsAreNotOutput(t *testing.T) {
+	got, _ := replayUpdates(t, standardacp.Kimi, `[
+  {"sessionUpdate":"tool_call","toolCallId":"a","title":"Bash","kind":"execute","status":"in_progress","content":[{"type":"content","content":{"type":"text","text":"{\"command\":"}}]},
+  {"sessionUpdate":"tool_call_update","toolCallId":"a","status":"in_progress","content":[{"type":"content","content":{"type":"text","text":"exit"}},{"type":"diff","path":"a","newText":"data"}]},
+  {"sessionUpdate":"tool_call_update","toolCallId":"a","status":"in_progress","rawInput":{"command":"exit 7"}},
+  {"sessionUpdate":"tool_call_update","toolCallId":"a","status":"failed","rawOutput":"probe\nCommand failed with exit code: 7.","content":[{"type":"content","content":{"type":"text","text":"probe\nCommand failed with exit code: 7."}},{"type":"content","content":{"type":"text","text":"keep"}}]},
+  {"sessionUpdate":"tool_call_update","toolCallId":"b","status":"completed","rawOutput":"Command executed successfully."},
+  {"sessionUpdate":"tool_call_update","toolCallId":"c","status":"completed","rawOutput":"the literal\nCommand failed with exit code: 7."}
+ ]`)
+	if len(got) != 6 || got[0].ToolCall.Status != acp.ToolCallStatusPending || len(got[0].ToolCall.Content) != 0 ||
+		len(got[1].ToolCallUpdate.Content) != 1 || got[1].ToolCallUpdate.Content[0].Diff == nil || *got[2].ToolCallUpdate.Status != acp.ToolCallStatusInProgress {
+		t.Fatal("argument frames must not be displayed as execution or output")
+	}
+	failed := got[3].ToolCallUpdate
+	out, _ := failed.RawOutput.(map[string]any)
+	if fmt.Sprint(out["exitCode"]) != "7" || out["stdout"] != "probe" || len(failed.Content) != 1 || failed.Content[0].Content.Content.Text.Text != "keep" {
+		t.Fatalf("failed command: %+v", failed)
+	}
+	silent, _ := got[4].ToolCallUpdate.RawOutput.(map[string]any)
+	if fmt.Sprint(silent["exitCode"]) != "0" || silent["stdout"] != "" || got[5].ToolCallUpdate.RawOutput != "the literal\nCommand failed with exit code: 7." {
+		t.Fatal("incorrect success handling")
+	}
+}
+
 func TestStandardACPProcess(t *testing.T) {
 	provider := os.Getenv("STANDARD_ACP_FIXTURE")
 	if provider == "" {
@@ -851,6 +969,13 @@ func TestStandardACPProcess(t *testing.T) {
 	kimiModeMenu := os.Getenv("STANDARD_ACP_KIMI_MODE_MENU")
 	kimiModernMode := kimiModeMenu == "modern" || kimiModeMenu == "unconfirmed"
 	version := "1.2.3"
+	if agy := os.Getenv("STANDARD_ACP_AGY_VERSION"); agy != "" {
+		version = agy
+	}
+	kimiVersion := os.Getenv("STANDARD_ACP_KIMI_VERSION")
+	if kimiVersion != "" {
+		version = kimiVersion
+	}
 	if provider == "gemini" {
 		version = "0.62.0"
 		if selected := os.Getenv("STANDARD_ACP_GEMINI_VERSION"); selected != "" {
@@ -909,7 +1034,7 @@ func TestStandardACPProcess(t *testing.T) {
 	}
 	legacy := func() jsonObject {
 		return jsonObject{"currentModelId": model, "availableModels": []any{
-			jsonObject{"modelId": "fixture/default", "name": "Default"}, jsonObject{"modelId": "fixture/alternate", "name": "Alternate",
+			jsonObject{"modelId": "fixture/default", "name": "Default", "_meta": jsonObject{"totalContextTokens": 128000}}, jsonObject{"modelId": "fixture/alternate", "name": "Alternate",
 				"_meta": jsonObject{"supportsReasoningEffort": true, "reasoningEfforts": []any{
 					jsonObject{"id": "deliberate", "value": "high", "label": "Deliberate", "default": true},
 				}}},
@@ -918,6 +1043,15 @@ func TestStandardACPProcess(t *testing.T) {
 	usage := jsonObject{"inputTokens": 16, "outputTokens": 4, "totalTokens": 20}
 	if provider == "opencode" {
 		usage = jsonObject{"inputTokens": 16, "outputTokens": 4, "thoughtTokens": 3, "cachedReadTokens": 2, "totalTokens": 25}
+	}
+	sendUpdates := func(session any, raw string) {
+		var updates []json.RawMessage
+		if json.Unmarshal([]byte(raw), &updates) != nil {
+			os.Exit(90)
+		}
+		for _, update := range updates {
+			_ = out.Encode(jsonObject{"jsonrpc": "2.0", "method": "session/update", "params": jsonObject{"sessionId": session, "update": update}})
+		}
 	}
 	for s.Scan() {
 		var request struct {
@@ -938,6 +1072,15 @@ func TestStandardACPProcess(t *testing.T) {
 			result = jsonObject{"protocolVersion": 1, "agentCapabilities": jsonObject{"loadSession": true,
 				"sessionCapabilities": jsonObject{"close": jsonObject{}, "list": jsonObject{}, "resume": jsonObject{}},
 				"mcpCapabilities":     jsonObject{"http": true}},
+			}
+			if kimiVersion != "" {
+				caps := result["agentCapabilities"].(jsonObject)["sessionCapabilities"].(jsonObject)
+				if os.Getenv("STANDARD_ACP_KIMI_MISSING") != "fork" {
+					caps["fork"] = jsonObject{}
+				}
+				if os.Getenv("STANDARD_ACP_KIMI_MISSING") == "close" {
+					delete(caps, "close")
+				}
 			}
 			if provider == "grok" {
 				result["_meta"] = jsonObject{"grokShell": true, "x.ai/pluginDirs": os.Getenv("GROK_PLUGIN_FIXTURE_DIR") != "", "agentVersion": version, "defaultAuthMethodId": "xai.api_key"}
@@ -1095,8 +1238,37 @@ func TestStandardACPProcess(t *testing.T) {
 				model, _ = request.Params["value"].(string)
 			}
 			result["configOptions"] = options()
+		case "session/fork":
+			result = jsonObject{"sessionId": "forked", "configOptions": options()}
 		case "session/close":
 		case "session/prompt":
+			if path := os.Getenv("STANDARD_ACP_COMMAND_LOG"); path != "" {
+				body, _ := json.Marshal(request.Params["prompt"])
+				if os.WriteFile(path, body, 0600) != nil {
+					os.Exit(94)
+				}
+			}
+			if raw := os.Getenv("STANDARD_ACP_UPDATES"); raw != "" {
+				sendUpdates(request.Params["sessionId"], raw)
+				if packets := os.Getenv("STANDARD_ACP_PACKETS"); packets != "" {
+					var notifications []jsonObject
+					if json.Unmarshal([]byte(packets), &notifications) != nil {
+						os.Exit(91)
+					}
+					for _, n := range notifications {
+						n["jsonrpc"] = "2.0"
+						_ = out.Encode(n)
+					}
+				}
+				result = jsonObject{"stopReason": "end_turn"}
+				if raw := os.Getenv("STANDARD_ACP_RESULT_USAGE"); raw != "" {
+					result["usage"] = json.RawMessage(raw)
+				}
+				if meta := os.Getenv("STANDARD_ACP_RESULT_META"); meta != "" {
+					result["_meta"] = json.RawMessage(meta)
+				}
+				break
+			}
 			if failure := os.Getenv("STANDARD_ACP_OPENCODE_ERROR"); provider == "opencode" && failure != "" {
 				response["error"] = jsonObject{"code": -32603, "message": "Internal error: Free usage limit reached", "data": jsonObject{"errorName": "provider." + failure, "credential": "private-provider-detail"}}
 				break
@@ -1210,6 +1382,13 @@ func TestStandardACPProcess(t *testing.T) {
 		}
 		if out.Encode(response) != nil {
 			os.Exit(47)
+		}
+		if command := os.Getenv("STANDARD_ACP_COMMAND"); request.Method == "session/new" && command != "" {
+			sendUpdates(result["sessionId"], fmt.Sprintf(`[{"sessionUpdate":"available_commands_update","availableCommands":[{"name":%q,"description":"native command"}]}]`, command))
+		}
+		if raw := os.Getenv("STANDARD_ACP_LATE_UPDATES"); request.Method == "session/prompt" && raw != "" {
+			sendUpdates("not-this-session", raw)
+			sendUpdates(request.Params["sessionId"], raw)
 		}
 	}
 	os.Exit(0)

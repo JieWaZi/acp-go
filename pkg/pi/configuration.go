@@ -22,6 +22,8 @@ type nativeModel struct {
 	Name string `json:"name"`
 	// Reasoning is the model's reported support for thinking controls.
 	Reasoning *bool `json:"reasoning"`
+	// ContextWindow is the model limit supplied by get_state.
+	ContextWindow int64 `json:"contextWindow"`
 }
 
 func (m nativeModel) key() string {
@@ -134,6 +136,7 @@ func (s *session) configuration(ctx context.Context) ([]acp.SessionConfigOption,
 	if !slices.Contains(levels, state.ThinkingLevel) {
 		return nil, errors.New("Pi effective thinking level is absent from its native menu")
 	}
+	s.contextWindow = state.Model.ContextWindow
 	return []acp.SessionConfigOption{
 		selectOption("model", "Model", "model", state.Model.key(), modelOptions(models, state, levels)),
 		thinkingOption(state.ThinkingLevel, levels),

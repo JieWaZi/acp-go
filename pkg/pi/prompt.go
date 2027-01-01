@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -515,7 +514,7 @@ func (c *Client) Compact(ctx context.Context, r acpmeta.CompactRequest) (acpmeta
 		return acpmeta.CompactResponse{}, err
 	}
 	defer end()
-	var raw json.RawMessage
+	var raw *nativeResult
 	sent, err := s.rpc.request(ctx, s.rpc.nextID(), "compact", nil, &raw, nil)
 	if err != nil {
 		var rejected *rpcRejection
@@ -524,5 +523,5 @@ func (c *Client) Compact(ctx context.Context, r acpmeta.CompactRequest) (acpmeta
 		}
 		return acpmeta.CompactResponse{}, err
 	}
-	return acpmeta.CompactResponse{Status: acpmeta.NativeTurnCompleted}, nil
+	return acpmeta.CompactResponse{Status: acpmeta.NativeTurnCompleted, Compaction: raw.compaction()}, nil
 }

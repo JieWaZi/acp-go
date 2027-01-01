@@ -1,15 +1,19 @@
 package standardacp
 
-import acp "github.com/JieWaZi/acp-go-sdk"
+import (
+	acp "github.com/JieWaZi/acp-go-sdk"
+	"slices"
+)
 
 // The ACP delivery copy belongs to the observer. Move known aliases in that
 // copy, retaining unknown fields and leaving canonical values authoritative.
 func normalizeAntigravityTool(update *acp.SessionUpdate) {
 	var input, output any
+	var content *[]acp.ToolCallContent
 	if call := update.ToolCall; call != nil {
-		input, output = call.RawInput, call.RawOutput
+		input, output, content = call.RawInput, call.RawOutput, &call.Content
 	} else if change := update.ToolCallUpdate; change != nil {
-		input, output = change.RawInput, change.RawOutput
+		input, output, content = change.RawInput, change.RawOutput, &change.Content
 	}
 	if args, ok := input.(map[string]any); ok {
 		agyField(args, "command", "CommandLine", "command_line", "commandLine")
@@ -41,6 +45,17 @@ func normalizeAntigravityTool(update *acp.SessionUpdate) {
 	if result, ok := output.(map[string]any); ok {
 		agyField(result, "stdout", "combinedOutput", "combined_output")
 		agyField(result, "exitCode", "exit_code")
+		if result["exitCode"] != nil {
+			agyField(result, "stdout", "output")
+			if text, ok := result["stdout"].(string); ok {
+				output = text
+			}
+		}
+	}
+	if text, ok := output.(string); ok && content != nil {
+		*content = slices.DeleteFunc(*content, func(block acp.ToolCallContent) bool {
+			return block.Content != nil && block.Content.Content.Text != nil && block.Content.Content.Text.Text == text
+		})
 	}
 }
 

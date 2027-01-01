@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"strings"
 	"time"
 
@@ -39,6 +40,8 @@ type observation struct {
 	scope agentclient.Scope
 	// update is the typed ACP event.
 	update acp.SessionNotification
+	// owned transfers a freshly decoded frame with no shared session state.
+	owned bool
 	// action optionally delivers a captured reverse notification.
 	action func(context.Context) error
 	// size accounts for the native frame associated with the event.
@@ -77,7 +80,9 @@ func newDelivery(parent context.Context) *delivery {
 
 func (c *Client) receive(frame acp.ReceiveNotification) {
 	if frame.Method != acp.ClientMethodSessionUpdate {
-		c.receivePrivateNotification(frame)
+		if !c.receiveContextReport(frame, "") {
+			c.receivePrivateNotification(frame)
+		}
 		return
 	}
 	if len(frame.Params) > maxOpeningBytes {
@@ -109,6 +114,8 @@ func (c *Client) receive(frame acp.ReceiveNotification) {
 	var discriminator struct {
 		// Kind routes the bounded technical fold for recognized updates.
 		Kind string `json:"sessionUpdate"`
+		// ToolName is an optional provider extension on tool notifications.
+		ToolName json.RawMessage `json:"name"`
 		// ConfigOptions is the raw directory.
 		ConfigOptions json.RawMessage `json:"configOptions"`
 		// Status reports completion of an optional native compaction notification.
@@ -120,65 +127,54 @@ func (c *Client) receive(frame acp.ReceiveNotification) {
 		return
 	}
 	if discriminator.Kind == "compaction_update" {
-		id, status := discriminator.CompactionID, discriminator.Status
-		if id == "" || len(id) > 512 {
-			return
-		}
-		switch status {
-		case acpmeta.CompactionRunning, "completed", acpmeta.CompactionFailed, acpmeta.CompactionCancelled:
+		b := acpmeta.ContextCompaction{ID: discriminator.CompactionID, Status: discriminator.Status}
+		switch b.Status {
+		case "completed":
+			b.Status = ""
+		case acpmeta.CompactionRunning, acpmeta.CompactionFailed, acpmeta.CompactionCancelled:
 		default:
 			return
 		}
 		c.mu.Lock()
-		defer c.mu.Unlock()
-		s := c.sessions[raw.ID]
-		if s == nil || c.closed {
-			return
-		}
-		t := c.turn
-		if t == nil || t.session != s || !t.writing || t.terminal {
-			if status == "completed" {
-				s.instructionEpoch++
-				s.instructionPrompts = 0
-				s.contextUsed = nil
-			}
-			return
-		}
-		old := t.compactions[id]
-		if old == status || old == "completed" || old == "" && len(t.compactions) >= 128 {
-			return
-		}
-		if t.compactions == nil {
-			t.compactions = make(map[string]string)
-		}
-		t.compactions[id] = status
-		if old == acpmeta.CompactionRunning {
-			t.compacting--
-		}
-		boundary := acpmeta.ContextCompaction{ID: id, Status: status}
-		switch status {
-		case acpmeta.CompactionRunning:
-			t.compacting++
-			if s.contextUsed != nil {
-				boundary.TokensBefore = *s.contextUsed
-			}
-		case "completed":
-			boundary.Status = ""
-			s.instructionEpoch++
-			s.instructionPrompts = 0
-			s.contextUsed = nil
-			t.contextUsage.UsedTokens = nil
-		default:
-			if old != acpmeta.CompactionRunning {
-				return
-			}
-		}
-		c.enqueueLocked(t.delivery, t.scope, boundary.Notification(s.id), len(frame.Params))
+		c.recordCompactionLocked(c.sessions[raw.ID], b, len(frame.Params))
+		c.mu.Unlock()
+		return
+	}
+	if c.receiveContextReport(frame, discriminator.Kind) {
 		return
 	}
 	update := receivedUpdate{sequence: frame.Sequence, size: len(frame.Params), id: raw.ID}
 	if json.Unmarshal(frame.Params, &update.note) != nil {
 		return
+	}
+	if name := c.opts.Protocol.ToolName; name != nil && len(discriminator.ToolName) > 0 && len(discriminator.ToolName) <= 258 {
+		var meta *map[string]any
+		if call := update.note.Update.ToolCall; call != nil {
+			meta = &call.Meta
+		} else if change := update.note.Update.ToolCallUpdate; change != nil {
+			meta = &change.Meta
+		}
+		var rawName string
+		if meta != nil && json.Unmarshal(discriminator.ToolName, &rawName) == nil && rawName != "" {
+			if *meta == nil {
+				*meta = make(map[string]any)
+			}
+			(*meta)[acpmeta.ToolNameKey] = name(rawName)
+		}
+	}
+	if read := c.opts.Protocol.ReadCompaction; read != nil {
+		if b, ok := read(update.note.Update, raw.Update); ok {
+			c.mu.Lock()
+			// Anonymous text has no native ID. A late background result can
+			// only close a start observed on this session and this prompt.
+			t := c.turn
+			if update.note.Update.AgentMessageChunk == nil || b.Status == acpmeta.CompactionRunning ||
+				t != nil && t.session.id == raw.ID && t.compactions[b.ID].Status == acpmeta.CompactionRunning {
+				c.recordCompactionLocked(c.sessions[raw.ID], b, update.size)
+			}
+			c.mu.Unlock()
+			return
+		}
 	}
 	switch discriminator.Kind {
 	case "config_option_update":
@@ -217,18 +213,47 @@ func (c *Client) receive(frame acp.ReceiveNotification) {
 	if !c.applySessionUpdateLocked(s, &update) {
 		return
 	}
+	if reader := c.opts.Protocol.Context; reader != nil && len(update.note.Meta) > 0 {
+		if t := c.turn; t != nil && t.session == s && t.writing && !t.terminal {
+			if used := reader.Used(update.note.Meta); used > 0 {
+				c.applyContextReportLocked(t, ContextReport{Used: used}, true)
+			}
+		}
+	}
 	if sessionUpdate(update.note.Update) {
 		c.enqueueLocked(nil, agentclient.Scope{SessionID: s.id}, update.note, update.size)
 		return
 	}
 	t := c.turn
-	if t == nil || t.session != s || !t.writing || t.terminal {
+	if t == nil || t.session != s || !t.writing {
+		return
+	}
+	if t.terminal {
+		u := update.usage
+		if t.reportReady == nil || t.cancelled || t.compacting > 0 || u == nil || u.Used == nil || *u.Used < 0 || u.Size == nil || *u.Size <= 0 || len(u.Meta) > 0 {
+			return
+		}
+		c.foldTurnUpdateLocked(t, update)
+		t.reportReceived()
 		return
 	}
 	c.foldTurnUpdateLocked(t, update)
 }
 
 func (c *Client) applySessionUpdateLocked(s *session, update *receivedUpdate) bool {
+	if commands := update.note.Update.AvailableCommandsUpdate; commands != nil && c.opts.Protocol.CompactCommand != nil {
+		s.compactCommand = false
+		for _, cmd := range commands.AvailableCommands {
+			if cmd.Name == "compact" || cmd.Name == "/compact" {
+				s.compactCommand = true
+				break
+			}
+		}
+		if s.commandsReady != nil {
+			close(s.commandsReady)
+			s.commandsReady = nil
+		}
+	}
 	if commands := update.note.Update.AvailableCommandsUpdate; commands != nil && c.opts.Protocol.SkillDescription != nil {
 		var catalog skillcatalog.Catalog
 		for _, command := range commands.AvailableCommands {
@@ -318,6 +343,13 @@ func (c *Client) foldTurnUpdateLocked(t *turn, update receivedUpdate) {
 		switch classify(c.version, u.AgentMessageChunk.Content.Text.Text) {
 		case TextNoise:
 			return
+		case TextProviderFailure:
+			t.providerFailure = true
+			return
+		case TextAnswer:
+			if t.providerFailure && strings.TrimSpace(u.AgentMessageChunk.Content.Text.Text) != "" {
+				t.providerFailure = false
+			}
 		case TextAuthenticationLost:
 			t.authLost = true
 			return
@@ -341,53 +373,60 @@ func (c *Client) foldTurnUpdateLocked(t *turn, update receivedUpdate) {
 		t.associated, t.observedOutput = true, true
 	}
 	if update.usage != nil {
-		if t.compacting > 0 && c.opts.Protocol.StaleCompactionUsage {
-			return
-		}
-		if adjust := c.opts.Protocol.WorkingWindow; adjust != nil && update.usage.Size != nil && *update.usage.Size > 0 {
-			if model := modelOption(t.session.config.options); model != nil {
-				size := adjust(string(model.CurrentValue), *update.usage.Size)
-				update.usage.Size = &size
-				if u.UsageUpdate != nil {
-					u.UsageUpdate.Size = int(size)
+		used, size := nonnegative(update.usage.Used), nonnegative(update.usage.Size)
+		if size != nil && *size > 0 {
+			if adjust := c.opts.Protocol.WorkingWindow; adjust != nil {
+				if model := modelOption(t.session.config.options); model != nil {
+					n := adjust(string(model.CurrentValue), *size)
+					size = &n
 				}
 			}
-		}
-		if used := nonnegative(update.usage.Used); used != nil {
-			if previous := t.session.contextUsed; previous != nil && float64(*used) < float64(*previous)*compactionContextRatio {
-				t.session.instructionEpoch++
-				t.session.instructionPrompts = 0
-			}
-			t.session.contextUsed = used
-			t.contextUsage.UsedTokens = used
-			t.contextUsage.Estimated = true
-			if u.UsageUpdate != nil {
-				if u.UsageUpdate.Meta == nil {
-					u.UsageUpdate.Meta = make(map[string]any)
-				}
-				u.UsageUpdate.Meta[acpmeta.ContextEstimatedKey] = true
+			if *size > 0 {
+				t.session.contextWindow = size
+				t.contextUsage.WindowTokens = size
 			}
 		}
-		if size := nonnegative(update.usage.Size); size != nil && *size > 0 {
-			t.contextUsage.WindowTokens = size
+		if (t.manualCompact || t.compacting > 0) && c.opts.Protocol.StaleCompactionUsage {
+			// The summarizer's occupancy is stale even when the window or
+			// attributable consumption information is still useful.
+			used = nil
+		}
+		if used != nil {
+			t.recordContextUsed(used)
 		}
 		if update.auxiliary != nil {
 			t.usage.recordObservation(*update.auxiliary)
 		}
 		decoded, attributable := t.usage.recordMetadata(update.usage.Meta)
 		t.associated = t.associated || attributable
-		if decoded && !attributable && u.UsageUpdate != nil {
-			// The host treats TurnUsage metadata as an invocation snapshot. Keep
-			// the auxiliary evidence in the terminal result and project only
-			// the standard context update when both fields are actually present.
-			used, size := nonnegative(update.usage.Used), nonnegative(update.usage.Size)
-			if used == nil || size == nil || *size == 0 {
-				return
+		if sample := u.UsageUpdate; sample != nil {
+			if decoded && !attributable {
+				// Auxiliary counters survive in the outcome without being billed twice.
+				delete(sample.Meta, "acp-go/turn-usage")
 			}
-			delete(u.UsageUpdate.Meta, "acp-go/turn-usage")
+			if used == nil || t.session.contextWindow == nil {
+				if !attributable {
+					return
+				}
+				if report, ok := acpmeta.ReadTurnUsage(sample.Meta); ok && report.ContextKnown {
+					report.ContextKnown = false
+					sample.Meta = acpmeta.WithTurnUsage(sample.Meta, report)
+				}
+			} else {
+				sample.Size = int(*t.session.contextWindow)
+				if sample.Meta == nil {
+					sample.Meta = make(map[string]any)
+				}
+				sample.Meta[acpmeta.ContextEstimatedKey] = true
+			}
 		}
 	}
-	c.enqueueLocked(t.delivery, t.scope, update.note, update.size)
+	if !t.manualCompact && c.host.Observe != nil {
+		// Live message and tool frames were decoded here. Only scalar IDs are
+		// retained by the session, so the observer can own these payloads.
+		owned := u.AgentMessageChunk != nil || u.AgentThoughtChunk != nil || u.ToolCall != nil || u.ToolCallUpdate != nil
+		c.enqueueObservationLocked(observation{batch: t.delivery, scope: t.scope, update: update.note, size: update.size, owned: owned})
+	}
 }
 
 func (c *Client) enqueueLocked(batch *delivery, scope agentclient.Scope, update acp.SessionNotification, size int) {
@@ -448,15 +487,20 @@ func (c *Client) deliver() {
 			if ctx.Err() == nil && o.action != nil {
 				err = o.action(ctx)
 			} else if ctx.Err() == nil {
-				// Callers own their projection and may change it. No mutable
-				// config value is shared with the native session directory.
-				note, cloneErr := clone(o.update)
-				if cloneErr != nil {
+				// Replay, configuration and reverse callbacks may share mutable
+				// values with the session. Only detached wire payloads can move.
+				note := o.update
+				if !o.owned {
+					note, err = clone(o.update)
+				}
+				if err != nil {
 					err = errors.New("invalid ACP agent observation")
-				} else {
-					if normalize := c.opts.Protocol.NormalizeTool; normalize != nil && (note.Update.ToolCall != nil || note.Update.ToolCallUpdate != nil) {
-						normalize(&note.Update)
+				} else if note.Update.ToolCall != nil || note.Update.ToolCallUpdate != nil {
+					c.opts.Protocol.normalizeTool(&note.Update)
+					if note.Update.ToolCall != nil || note.Update.ToolCallUpdate != nil {
+						err = c.host.Observe(ctx, o.scope, note)
 					}
+				} else {
 					err = c.host.Observe(ctx, o.scope, note)
 				}
 			}
@@ -473,6 +517,29 @@ func (c *Client) deliver() {
 			}
 			c.mu.Unlock()
 		}
+	}
+}
+
+// normalizeTool resolves terminal command evidence once, before observers
+// split into live, historical and trace projections. In-flight exit codes can
+// describe previous steps and must not terminate a running command.
+func (p *Protocol) normalizeTool(update *acp.SessionUpdate) {
+	if p.NormalizeTool != nil {
+		p.NormalizeTool(update)
+	}
+	var status *acp.ToolCallStatus
+	var output any
+	if call := update.ToolCall; call != nil {
+		status, output = &call.Status, call.RawOutput
+	} else if change := update.ToolCallUpdate; change != nil {
+		status, output = change.Status, change.RawOutput
+	}
+	if status == nil || *status != acp.ToolCallStatusCompleted {
+		return
+	}
+	fields, _ := output.(map[string]any)
+	if exit, ok := fields["exitCode"].(float64); ok && exit != 0 && math.Abs(exit) <= 1<<53-1 && math.Trunc(exit) == exit {
+		*status = acp.ToolCallStatusFailed
 	}
 }
 

@@ -20,6 +20,8 @@ type ContextCompaction struct {
 	TokensBefore int64 `json:"tokensBefore,omitempty"`
 	// TokensAfter is context occupancy after summarization.
 	TokensAfter int64 `json:"tokensAfter,omitempty"`
+	// EstimatedAfter distinguishes an estimated post-compaction size from a measured count.
+	EstimatedAfter bool `json:"estimatedAfter,omitempty"`
 }
 
 // Notification carries no summary or prompt text and does not synthesize a tool.
@@ -36,6 +38,9 @@ func (c ContextCompaction) Notification(id acp.SessionId) acp.SessionNotificatio
 	}
 	if c.TokensAfter > 0 {
 		fields["tokensAfter"] = c.TokensAfter
+		if c.EstimatedAfter {
+			fields["estimatedAfter"] = true
+		}
 	}
 	return acp.SessionNotification{SessionId: id, Meta: map[string]any{compactionKey: fields}, Update: acp.SessionUpdate{SessionInfoUpdate: &acp.SessionSessionInfoUpdate{SessionUpdate: "session_info_update"}}}
 }
@@ -58,5 +63,6 @@ func ReadContextCompaction(note acp.SessionNotification) (ContextCompaction, boo
 	}
 	before, _ := usageInteger(fields["tokensBefore"])
 	after, _ := usageInteger(fields["tokensAfter"])
-	return ContextCompaction{ID: id, Status: status, TokensBefore: before, TokensAfter: after}, true
+	estimate, _ := fields["estimatedAfter"].(bool)
+	return ContextCompaction{ID: id, Status: status, TokensBefore: before, TokensAfter: after, EstimatedAfter: after > 0 && estimate}, true
 }

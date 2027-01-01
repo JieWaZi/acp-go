@@ -100,6 +100,14 @@ func (c *Client) applyConfigurationLocked(s *session, raw, legacyRaw json.RawMes
 	if model := modelOption(next.options); model != nil && !next.legacy && next.currentAt[model.Id] == seq {
 		next.legacyRequested = ""
 	}
+	if old, current := modelOption(s.config.options), modelOption(next.options); old != nil && current != nil && old.CurrentValue != current.CurrentValue {
+		s.contextWindow = nil
+	}
+	if reader := c.opts.Protocol.Context; reader != nil && present(legacyRaw) {
+		if size := reader.Window(legacyRaw); size > 0 {
+			s.contextWindow = &size
+		}
+	}
 	s.config = next
 	return nil
 }

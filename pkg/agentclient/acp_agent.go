@@ -180,7 +180,7 @@ func (a *ACPAgent) HandleExtensionMethod(ctx context.Context, method string, par
 			return client.Steer(ctx, request)
 		}
 	case acpmeta.CompactMethod:
-		if client, ok := a.Client.(CompactingClient); ok {
+		if client, ok := Compactor(a.Client); ok {
 			var request acpmeta.CompactRequest
 			if json.Unmarshal(params, &request) != nil || request.SessionID == "" {
 				return nil, acp.NewInvalidParams(nil)

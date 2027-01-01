@@ -295,7 +295,7 @@ func DecodeCallbackIdentity(raw json.RawMessage) (CallbackIdentity, bool) {
 
 func (c *Client) resolveCallbackLocked(id CallbackIdentity) *turn {
 	t := c.turn
-	if c.closed || t == nil || !t.writing || t.cancelled || t.terminal {
+	if c.closed || t == nil || !t.writing || t.cancelled || t.terminal || t.manualCompact {
 		return nil
 	}
 	if id.SessionID != "" {

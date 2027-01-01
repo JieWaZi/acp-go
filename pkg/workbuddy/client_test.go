@@ -140,6 +140,64 @@ func TestWorkBuddyNativeQuestions(t *testing.T) {
 	}
 }
 
+func TestWorkBuddyToolEvidence(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cwd := t.TempDir()
+	var seen []*acp.SessionToolCallUpdate
+	client, err := workbuddy.NewClient(ctx, workbuddy.Options{
+		Executable: executable, PrefixArgs: []string{"-test.run=^TestNativeWorkBuddy$", "--"},
+		Environment:      append(os.Environ(), "WORKBUDDY_FIXTURE=tools", "WORKBUDDY_TRACE="+filepath.Join(cwd, "trace")),
+		WorkingDirectory: cwd,
+	}, agentclient.HostCallbacks{Observe: func(_ context.Context, _ agentclient.Scope, note acp.SessionNotification) error {
+		if item := note.Update.ToolCallUpdate; item != nil {
+			seen = append(seen, item)
+		}
+		return nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close(ctx)
+	if _, err = client.Initialize(ctx, acp.InitializeRequest{ProtocolVersion: 1}); err != nil {
+		t.Fatal(err)
+	}
+	sess, err := client.NewSession(ctx, acp.NewSessionRequest{Cwd: cwd})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := client.ReservePrompt(ctx, acp.PromptRequest{SessionId: sess.SessionId, Prompt: []acp.ContentBlock{acp.TextBlock("test")}}, agentclient.PromptOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result := run(); result.Outcome == nil || result.Receipt.OperationError != nil {
+		t.Fatalf("prompt: %+v", result)
+	}
+	if len(seen) != 4 {
+		t.Fatalf("tool events: %d", len(seen))
+	}
+	if len(seen[0].Content) != 1 || seen[0].Content[0].Diff == nil {
+		t.Error("partial arguments leaked or diff lost")
+	}
+	if seen[1].Meta["acp-go/tool-name"] != "Bash" {
+		t.Error("lost native tool identity")
+	}
+	out, _ := seen[1].RawOutput.(map[string]any)
+	if *seen[1].Status != acp.ToolCallStatusFailed || out["stdout"] != "ok" || out["stderr"] != "bad" || out["exitCode"] != float64(7) || len(seen[1].Content) != 0 {
+		t.Errorf("failed shell: %+v %+v", seen[1], out)
+	}
+	if *seen[2].Status != acp.ToolCallStatusCompleted || seen[2].RawOutput.(map[string]any)["text"] == nil {
+		t.Error("mistook an ordinary tool for bash")
+	}
+	if *seen[3].Status != acp.ToolCallStatusFailed || seen[3].RawOutput.(map[string]any)["text"] != "vendor changed the wrapper" {
+		t.Error("lost new shell format or ignored structured failure")
+	}
+}
+
 func TestWorkBuddyNativeEvidence(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -464,6 +522,23 @@ func TestNativeWorkBuddy(t *testing.T) {
 			reply(frame.ID, map[string]any{"configOptions": []any{modeOption("auto")}})
 		case "session/prompt":
 			promptID = frame.ID
+			if scenario == "tools" {
+				text := func(v string) map[string]any {
+					return map[string]any{"type": "content", "content": map[string]any{"type": "text", "text": v}}
+				}
+				update("workbuddy-session", map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "a", "content": []any{text("{\"command\":"), map[string]any{"type": "diff", "path": "a", "newText": "data"}}})
+				update("workbuddy-session", map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "a", "content": []any{text("arguments")}})
+				encoded := "Stdout: ok\r\nStderr: bad\r\nExit Code: 7\r\nSignal: (empty)"
+				for i, tool := range []string{"Bash", "Read", "Bash"} {
+					if i == 2 {
+						encoded = "vendor changed the wrapper"
+					}
+					update("workbuddy-session", map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": string(rune('a' + i)), "status": "completed", "rawOutput": map[string]any{"type": "text", "text": encoded}, "content": []any{text(encoded)},
+						"_meta": map[string]any{"codebuddy.ai/toolName": tool, "codebuddy.ai/rawResponse": map[string]any{"exitCode": 7}}})
+				}
+				reply(frame.ID, map[string]any{"stopReason": "end_turn"})
+				continue
+			}
 			if strings.HasPrefix(scenario, "history-") {
 				update("workbuddy-session", map[string]any{"sessionUpdate": "usage_update", "used": 320, "size": 100000,
 					"_meta": map[string]any{"usage": map[string]any{"completion_tokens": 11}}})

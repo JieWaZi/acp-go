@@ -84,6 +84,8 @@ type session struct {
 
 	// mu protects operation admission and the current prompt owner.
 	mu sync.Mutex
+	// contextWindow is the effective model limit from the last confirmed configuration.
+	contextWindow int64
 	// busy reserves the session for one foreground operation.
 	busy bool
 	// closing prevents admission during teardown.

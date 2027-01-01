@@ -79,7 +79,7 @@ func NewClient(ctx context.Context, options Options, host agentclient.HostCallba
 		Protocol: acpclient.Protocol{
 			PromptUsage: acpclient.UsageUnavailable, Private: interactionCodec{}, PrepareInitialize: prepareInitialize,
 			CwdBoundProcess: true, RequireLoadEvidence: true, ModeOption: "mode", BlockUntypedExtensions: true,
-			ReadPromptEvidence: readPromptEvidence, NormalizeUsage: normalizeUsage,
+			ReadPromptEvidence: readPromptEvidence, NormalizeUsage: normalizeUsage, NormalizeTool: normalizeTool,
 			CapturePromptJournal: func(ctx context.Context, scope acpclient.PromptJournalScope) func(context.Context, acpclient.PromptJournalReceipt) acpclient.PromptJournalEvidence {
 				return captureWorkBuddyHistory(ctx, scope, historyHome)
 			},

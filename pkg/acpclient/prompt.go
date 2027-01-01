@@ -41,8 +41,12 @@ type turn struct {
 	claimed atomic.Bool
 	// writing starts at the native write gate, before stdout can respond.
 	writing bool
+	// manualCompact keeps private slash commands out of ordinary prompt delivery.
+	manualCompact bool
 	// compactions tracks bounded, per-prompt progress and completion identities.
-	compactions map[string]string
+	compactions map[string]acpmeta.ContextCompaction
+	// reportReady waits for one verified context report after end_turn.
+	reportReady chan struct{}
 	// compacting counts still-running compactions on this prompt.
 	compacting int
 	// writeDone waits for local byte evidence before cancellation.
@@ -71,6 +75,8 @@ type turn struct {
 	inputAccepted bool
 	// associated records an explicit turn-scoped native update.
 	associated bool
+	// providerFailure marks a provisional in-band failure without a later answer.
+	providerFailure bool
 	// authLost is set only by an exact native sign-in failure chunk.
 	authLost bool
 	// elicitations binds completion to its original URL request.
@@ -99,6 +105,10 @@ type promptResponse struct {
 }
 
 func (c *Client) ReservePrompt(ctx context.Context, request acp.PromptRequest, options agentclient.PromptOptions) (func() agentclient.PromptResult, error) {
+	return c.reservePrompt(ctx, request, options, false)
+}
+
+func (c *Client) reservePrompt(ctx context.Context, request acp.PromptRequest, options agentclient.PromptOptions, manual bool) (func() agentclient.PromptResult, error) {
 	if request.SessionId == "" || len(request.Prompt) == 0 {
 		return nil, invalid("ACP agent prompt requires an open session and input")
 	}
@@ -135,7 +145,7 @@ func (c *Client) ReservePrompt(ctx context.Context, request acp.PromptRequest, o
 	if options.HostInvocationID == "" {
 		options.HostInvocationID = newID()
 	}
-	t := &turn{session: s, conn: c.conn, preparation: prep, stopPreparation: stopPrep, interactions: interactions,
+	t := &turn{session: s, manualCompact: manual, conn: c.conn, preparation: prep, stopPreparation: stopPrep, interactions: interactions,
 		stopInteractions: stopInteractions, settings: c.freezeSettings(s.config), delivery: newDelivery(c.ctx), writeDone: make(chan struct{}),
 		received: make(chan struct{}), settled: make(chan struct{}),
 		scope: agentclient.Scope{SessionID: s.id, HostInvocationID: options.HostInvocationID, NativeInvocationID: newID()},
@@ -169,6 +179,12 @@ func (c *Client) runPrompt(t *turn, request acp.PromptRequest, options agentclie
 		result.Receipt.OperationError = err
 		return result
 	}
+	if t.manualCompact {
+		if err := c.awaitCompactCommand(t); err != nil {
+			result.Receipt.OperationError = err
+			return result
+		}
+	}
 	if options.Prepare != nil {
 		cleanup, err := options.Prepare(t.preparation)
 		if cleanup != nil {
@@ -189,7 +205,7 @@ func (c *Client) runPrompt(t *turn, request acp.PromptRequest, options agentclie
 	c.mu.Lock()
 	instructions := t.session.instructions
 	epoch := t.session.instructionEpoch
-	if t.session.instructionPrompts > 0 && (t.session.contextUsed != nil || t.session.instructionPrompts < instructionRefreshPrompts) {
+	if t.manualCompact || t.session.instructionPrompts > 0 && (t.session.contextUsed != nil || t.session.instructionPrompts < instructionRefreshPrompts) {
 		instructions = ""
 	}
 	c.mu.Unlock()
@@ -207,7 +223,7 @@ func (c *Client) runPrompt(t *turn, request acp.PromptRequest, options agentclie
 		}
 	}
 	var settleJournal func(context.Context, PromptJournalReceipt) PromptJournalEvidence
-	if capture := c.opts.Protocol.CapturePromptJournal; capture != nil {
+	if capture := c.opts.Protocol.CapturePromptJournal; !t.manualCompact && capture != nil {
 		scope := PromptJournalScope{Version: c.verifiedNativeVersion(), SessionID: t.session.id, Cwd: t.session.cwd}
 		if c.initialized.AgentInfo == nil {
 			scope.LauncherVersion = c.version
@@ -229,6 +245,9 @@ func (c *Client) runPrompt(t *turn, request acp.PromptRequest, options agentclie
 			}
 			if t.cancelled || t.preparation.Err() != nil {
 				return context.Canceled
+			}
+			if t.manualCompact && !t.session.compactCommand {
+				return acp.NewMethodNotFound(acpmeta.CompactMethod)
 			}
 			for _, wanted := range t.settings {
 				if !c.settingActiveLocked(t.session, wanted) {
@@ -266,6 +285,14 @@ func (c *Client) runPrompt(t *turn, request acp.PromptRequest, options agentclie
 	operationErr := promptOperationError(c, r, t.session.id)
 	preAcceptanceRejection := c.preAcceptanceRejection(r.PeerErr, t.session.id)
 	var journal PromptJournalEvidence
+	if c.opts.Protocol.PostPromptReports != nil {
+		c.mu.Lock()
+		// The background control has no main-agent turn in the prompt journal.
+		if len(t.compactions) > 0 && c.opts.Protocol.PostPromptReports(c.verifiedNativeVersion()) {
+			settleJournal = nil
+		}
+		c.mu.Unlock()
+	}
 	if settleJournal != nil && !preAcceptanceRejection && r.Write.BytesWritten > 0 && r.Write.BytesWritten == r.Write.FrameBytes {
 		var receipt PromptJournalReceipt
 		if r.ResultValid && knownStopReason(r.Result.StopReason) {
@@ -277,6 +304,9 @@ func (c *Client) runPrompt(t *turn, request acp.PromptRequest, options agentclie
 			c.mu.Unlock()
 		}
 		journal = settleJournal(c.ctx, receipt)
+	}
+	if c.opts.Protocol.PostPromptReports != nil {
+		c.waitPromptReport(t)
 	}
 	c.mu.Lock()
 	if !t.terminal {
@@ -341,11 +371,21 @@ func (c *Client) runPrompt(t *turn, request acp.PromptRequest, options agentclie
 			t.outcome.Turn.ConsumedInputIDs = []string{t.input.InputID}
 		}
 	}
-	if result.Receipt.Admission == agentclient.AdmissionConfirmed && t.session.instructionEpoch == epoch {
+	if !t.manualCompact && result.Receipt.Admission == agentclient.AdmissionConfirmed && t.session.instructionEpoch == epoch {
 		if instructions != "" {
 			t.session.instructionPrompts = 1
 		} else if t.session.instructionPrompts > 0 && t.session.instructionPrompts < instructionRefreshPrompts {
 			t.session.instructionPrompts++
+		}
+	}
+	c.finishCompactionsLocked(t)
+	if t.manualCompact && t.outcome != nil && len(t.compactions) == 1 {
+		for _, b := range t.compactions {
+			if b.Status == "" && b.TokensAfter == 0 && t.contextUsage.UsedTokens != nil {
+				b.TokensAfter = *t.contextUsage.UsedTokens
+				b.EstimatedAfter = t.contextUsage.Estimated
+			}
+			t.outcome.Compaction = &b
 		}
 	}
 	c.sealDeliveryLocked(t.delivery)
@@ -400,17 +440,29 @@ func (c *Client) capturePromptResponse(t *turn, r acp.RequestReceipt[promptRespo
 	if c.turn != t || t.terminal {
 		return
 	}
+	if confirm := c.opts.Protocol.SilentCompaction; confirm != nil && t.manualCompact && !t.observedOutput && !t.providerFailure && !t.cancelled &&
+		len(t.compactions) == 0 && r.ResultValid && r.Result.StopReason == acp.StopReasonEndTurn && confirm(c.verifiedNativeVersion(), r.Result.Usage) {
+		c.recordCompactionLocked(t.session, acpmeta.ContextCompaction{ID: t.scope.NativeInvocationID}, 0)
+	}
 	t.terminal = true
 	t.stopInteractions()
 	close(t.received)
 	if r.ResultValid {
 		t.outcome = c.nativeOutcomeLocked(t, &r.Result, nil)
+		if reports := c.opts.Protocol.PostPromptReports; reports != nil && reports(c.verifiedNativeVersion()) &&
+			r.Result.StopReason == acp.StopReasonEndTurn && !t.cancelled && t.outcome != nil && t.outcome.NativeFailure == nil &&
+			(t.compacting > 0 || len(t.compactions) == 0 && t.contextUsage.UsedTokens == nil) {
+			t.reportReady = make(chan struct{})
+		}
 	} else {
 		t.outcome = c.nativeOutcomeLocked(t, nil, r.PeerErr)
 	}
 }
 
 func (c *Client) nativeOutcomeLocked(t *turn, response *promptResponse, peer *acp.RequestError) *agentclient.NativeOutcome {
+	if reader := c.opts.Protocol.Context; reader != nil && response != nil {
+		c.applyContextReportLocked(t, ContextReport{Used: reader.Used(response.Meta)}, false)
+	}
 	outcome := &agentclient.NativeOutcome{
 		Turn:         acpmeta.NativeTurn{InvocationID: t.scope.NativeInvocationID, Origin: acpmeta.NativeTurnOriginHost},
 		ContextUsage: t.contextUsage, ObservedOutput: t.observedOutput, PossibleSideEffects: true,
@@ -460,6 +512,10 @@ func (c *Client) nativeOutcomeLocked(t *turn, response *promptResponse, peer *ac
 		}
 	} else if peer != nil && t.associated {
 		outcome.NativeFailure = freezeProtocolError(c.safeSessionPeerError(peer, acp.AgentMethodSessionPrompt, t.session.id))
+		outcome.Turn.Status = acpmeta.NativeTurnFailed
+	}
+	if t.providerFailure && response != nil && response.StopReason == acp.StopReasonEndTurn && !t.cancelled && outcome.NativeFailure == nil {
+		outcome.NativeFailure = freezeProtocolError(&acp.RequestError{Code: -32603, Message: "ACP agent reported an execution failure", Data: map[string]any{"method": acp.AgentMethodSessionPrompt}})
 		outcome.Turn.Status = acpmeta.NativeTurnFailed
 	}
 	if fail := c.opts.Protocol.EmptyAnswerFailure; fail != nil && response != nil &&
@@ -598,6 +654,11 @@ func (c *Client) cancelTurn(t *turn) {
 }
 
 func (c *Client) captureCancelLocked(t *turn) {
+	if t.terminal && t.reportReady != nil {
+		t.cancelled = true
+		t.stopPreparation()
+		return
+	}
 	if t.cancelled || t.terminal {
 		return
 	}
