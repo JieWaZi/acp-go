@@ -57,9 +57,37 @@ func TestAntigravityUsageWindows(t *testing.T) {
 	}
 }
 
+func TestAntigravityUsageKeepsSiblingNamesAndValidWindows(t *testing.T) {
+	data := []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+		{"name":"Gemini","buckets":[
+			{"id":"gemini-a","name":"Pro limit remaining","window":"5h","remaining_fraction":0.5},
+			{"id":"gemini-b","name":"Flash","window":"5h","remaining_fraction":0.1},
+			{"id":"gemini-c","name":"bad","window":"5h","remaining_fraction":"bad"}
+		]},
+		{"name":"Partner","buckets":[{"id":"third","name":"Active","window":"weekly","remaining_fraction":0},{"id":"test","disabled":true}]}
+	]}}}`)
+	u, err := parseAntigravityUsage(data, time.Now())
+	if err != nil || len(u.Buckets) != 3 {
+		t.Fatalf("usage: %+v %v", u, err)
+	}
+	for i, want := range []string{"Gemini · Pro", "Gemini · Flash", "Partner"} {
+		if u.Buckets[i].Name == nil || *u.Buckets[i].Name != want {
+			t.Errorf("bucket %d: %+v, want %s", i, u.Buckets[i], want)
+		}
+	}
+	for _, groups := range []string{`[]`, `[{"name":"Gemini","description":"No quota reported","buckets":[]}]`} {
+		data := []byte(fmt.Sprintf(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":%s}}}`, groups))
+		if got, err := parseAntigravityUsage(data, time.Now()); err != nil || len(got.Buckets) != 0 {
+			t.Errorf("empty result: %+v %v", got, err)
+		}
+	}
+}
+
 func TestAntigravityUsageRejectsInvalidOutput(t *testing.T) {
 	for _, data := range []string{
 		`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":null}}}`,
+		`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"A","buckets":[{"id":"bad"}]}]}}}`,
+		`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"A","buckets":[{"id":"off","disabled":true,"remaining_fraction":1}]}]}}}`,
 		`{"status":"FAILED","command":{"name":"usage","data":{"groups":[]}}}`,
 		`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"buckets":[{"id":"bad","window":"weekly","remaining_fraction":"0"}]}]}}}`,
 		`{"status":"SUCCESS","command":{"name":"other","data":{"groups":[]}}}`,

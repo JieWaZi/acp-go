@@ -9,6 +9,8 @@ import (
 )
 
 var quotaReplies = map[string]string{
+	"quota_empty_map_with_legacy": `{"rateLimits":{"limitId":"codex","primary":{"usedPercent":100,"resetsAt":0,"windowDurationMins":301},"secondary":{"usedPercent":10,"windowDurationMins":10079}},"rateLimitsByLimitId":{}}`,
+	"quota_other_buckets":         `{"rateLimits":{"limitId":"codex","primary":{"usedPercent":40,"windowDurationMins":43201}},"rateLimitsByLimitId":{"review":{"primary":{"usedPercent":80,"windowDurationMins":302}}}}`,
 	"quota_current": `{
 		"ordinaryUsageAllowed":false,
 		"rateLimits":{"planType":"promax","primary":{"usedPercent":31}},
@@ -52,6 +54,26 @@ func TestCodexRateLimitReadPreservesPermissionAndSpendCaps(t *testing.T) {
 		if strings.Contains(line, "account/rateLimits/read") && strings.Contains(line, `"params"`) {
 			t.Fatalf("legacy servers require absent params: %s", line)
 		}
+	}
+}
+
+func TestCodexQuotaDoesNotLoseLegacyWindowToIncompleteMap(t *testing.T) {
+	for _, mode := range []string{"quota_empty_map_with_legacy", "quota_other_buckets"} {
+		t.Run(mode, func(t *testing.T) {
+			c, ctx, _, _ := newFixture(t, mode, agentclient.HostCallbacks{})
+			q, err := c.ReadAccountUsage(ctx)
+			if err != nil || len(q.Buckets) == 0 || q.Buckets[0].ID != "codex" {
+				t.Fatalf("missing primary: %+v %v", q, err)
+			}
+			windows := q.Buckets[0].Windows
+			if mode == "quota_empty_map_with_legacy" {
+				if len(q.Buckets) != 1 || len(windows) != 2 || windows[0].ResetAtUnixSeconds != nil || *windows[0].DurationSeconds != 5*3600 || *windows[1].DurationSeconds != 7*86400 {
+					t.Fatalf("wrong legacy windows: %+v", q.Buckets)
+				}
+			} else if len(q.Buckets) != 2 || len(windows) != 1 || *windows[0].DurationSeconds != 30*86400 || q.Buckets[1].ID != "review" || *q.Buckets[1].Windows[0].DurationSeconds != 302*60 {
+				t.Fatalf("lost independent bucket or custom duration: %+v", q.Buckets)
+			}
+		})
 	}
 }
 

@@ -519,12 +519,19 @@ func (c *Client) ReadAccountUsage(ctx context.Context) (acpmeta.AccountUsage, er
 		}
 	}
 	buckets := native.RateLimitsByLimitID
-	if buckets == nil && native.Single != nil {
-		id := value(native.Single.LimitID)
-		if id == "" {
+	// The map may be empty or contain only additional buckets. Prefer its
+	// version on a collision and never invent an ID beside a populated map.
+	if single := native.Single; single != nil {
+		id := value(single.LimitID)
+		if id == "" && len(buckets) == 0 {
 			id = "codex"
 		}
-		buckets = map[string]protocol.RateLimits{id: *native.Single}
+		if _, reported := buckets[id]; !reported && id != "" {
+			if buckets == nil {
+				buckets = make(map[string]protocol.RateLimits)
+			}
+			buckets[id] = *single
+		}
 	}
 	if buckets != nil {
 		result.Buckets = make([]acpmeta.AccountUsageBucket, 0, len(buckets))
@@ -549,6 +556,27 @@ func quotaAmount(raw string) *json.Number {
 		return nil
 	}
 	return &amount
+}
+
+// Older app-servers can round a nominal window by one minute. Preserve
+// custom periods and the absence of a duration independently of the slot.
+func quotaWindowSeconds(minutes int64) *int64 {
+	if minutes <= 0 || minutes > math.MaxInt64/60 {
+		return nil
+	}
+	for _, nominal := range [...]int64{5 * 60, 7 * 24 * 60, 30 * 24 * 60} {
+		if minutes >= nominal-1 && minutes <= nominal+1 {
+			return pointer(nominal * 60)
+		}
+	}
+	return pointer(minutes * 60)
+}
+
+func quotaReset(seconds *int64) *int64 {
+	if seconds == nil || *seconds <= 0 || *seconds > 253402300799 {
+		return nil
+	}
+	return seconds
 }
 
 func quotaBucket(id string, native protocol.RateLimits) (acpmeta.AccountUsageBucket, error) {
@@ -585,25 +613,19 @@ func quotaBucket(id string, native protocol.RateLimits) (acpmeta.AccountUsageBuc
 		if err != nil {
 			return bucket, err
 		}
-		bucket.Windows = append(bucket.Windows, acpmeta.AccountUsageWindow{Kind: "individual", RemainingPercent: remaining, ResetAtUnixSeconds: item.ResetsAt})
+		bucket.Windows = append(bucket.Windows, acpmeta.AccountUsageWindow{Kind: "individual", RemainingPercent: remaining, ResetAtUnixSeconds: quotaReset(item.ResetsAt)})
 	}
 	for i, item := range []*protocol.PrimaryClass{native.Primary, native.Secondary} {
 		if item == nil {
 			continue
 		}
-		window := acpmeta.AccountUsageWindow{Kind: []string{"primary", "secondary"}[i], ResetAtUnixSeconds: item.ResetsAt}
+		window := acpmeta.AccountUsageWindow{Kind: []string{"primary", "secondary"}[i], ResetAtUnixSeconds: quotaReset(item.ResetsAt)}
 		pct, err := percent(item.UsedPercent)
 		if err != nil {
 			return bucket, err
 		}
 		window.UsedPercent = pct
-		if item.WindowDurationMins != nil {
-			minutes := *item.WindowDurationMins
-			if minutes < 0 || minutes > math.MaxInt64/60 {
-				return bucket, errors.New("Codex quota duration is out of range")
-			}
-			window.DurationSeconds = pointer(minutes * 60)
-		}
+		window.DurationSeconds = quotaWindowSeconds(value(item.WindowDurationMins))
 		bucket.Windows = append(bucket.Windows, window)
 	}
 	return bucket, nil

@@ -148,14 +148,18 @@ type antigravityUsageAnswer struct {
 		// Data holds model-family allowances.
 		Data struct {
 			// Groups is required even for a known empty result.
-			Groups []struct {
-				// Name is the family display label.
-				Name string `json:"name"`
-				// Buckets reports one observation per native quota window.
-				Buckets []antigravityUsageBucket `json:"buckets"`
-			} `json:"groups"`
+			Groups []json.RawMessage `json:"groups"`
 		} `json:"data"`
 	} `json:"command"`
+}
+
+type antigravityUsageGroup struct {
+	// Name is the family display label.
+	Name string `json:"name"`
+	// Description explains an intentionally empty allowance.
+	Description string `json:"description"`
+	// Buckets are decoded separately so a bad slot cannot erase its siblings.
+	Buckets []json.RawMessage `json:"buckets"`
 }
 
 type antigravityUsageBucket struct {
@@ -200,27 +204,60 @@ func parseAntigravityUsage(data []byte, requestedAt time.Time) (acpmeta.AccountU
 		return acpmeta.AccountUsage{}, errAntigravityUsage
 	}
 	usage := acpmeta.AccountUsage{Buckets: []acpmeta.AccountUsageBucket{}}
-	// Native IDs distinguish independent pools even when model families share a prefix.
-	for _, group := range answer.Command.Data.Groups {
-		for _, b := range group.Buckets {
-			b.ID = strings.TrimSpace(b.ID)
-			if b.ID == "" || b.Disabled || b.Remaining == nil {
+	// An empty reply is valid only when the CLI reported no groups or
+	// explicitly explained each empty group. Malformed data is retryable.
+	empty := true
+	for _, raw := range answer.Command.Data.Groups {
+		var group antigravityUsageGroup
+		if json.Unmarshal(raw, &group) != nil || group.Buckets == nil {
+			empty = false
+			continue
+		}
+		group.Name = strings.TrimSpace(group.Name)
+		if len(group.Buckets) == 0 && group.Name != "" && strings.TrimSpace(group.Description) != "" {
+			continue
+		}
+		empty = false
+		var valid []antigravityUsageBucket
+		for _, slot := range group.Buckets {
+			var b antigravityUsageBucket
+			if json.Unmarshal(slot, &b) != nil || b.Disabled || b.Remaining == nil {
 				continue
 			}
-			name := strings.TrimSpace(group.Name)
-			if name == "" {
-				name = strings.TrimSpace(b.Name)
+			if b.ID = strings.TrimSpace(b.ID); b.ID != "" {
+				valid = append(valid, b)
 			}
-			if name == "" {
-				name = b.ID
-			}
+		}
+		for _, b := range valid {
+			name := b.displayName(group.Name, len(valid))
 			usage.Buckets = append(usage.Buckets, acpmeta.AccountUsageBucket{
 				ID: b.ID, Name: &name, Windows: []acpmeta.AccountUsageWindow{b.window(requestedAt)},
 			})
 		}
 	}
+	if !empty && len(usage.Buckets) == 0 {
+		return acpmeta.AccountUsage{}, errAntigravityUsage
+	}
 	usage.Available = acp.Ptr(len(usage.Buckets) > 0)
 	return usage, nil
+}
+
+func (b antigravityUsageBucket) displayName(group string, siblings int) string {
+	label := strings.TrimSpace(b.Name)
+	const suffix = "limit remaining"
+	if strings.HasSuffix(strings.ToLower(label), suffix) {
+		label = strings.TrimSpace(label[:len(label)-len(suffix)])
+	}
+	switch {
+	case group == "" && label == "":
+		return b.ID
+	case group == "":
+		return label
+	case siblings > 1 && label != "" && label != group:
+		return group + " · " + label
+	default:
+		return group
+	}
 }
 
 func (b antigravityUsageBucket) window(requestedAt time.Time) acpmeta.AccountUsageWindow {

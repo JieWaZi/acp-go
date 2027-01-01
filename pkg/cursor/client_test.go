@@ -1800,14 +1800,15 @@ func TestNativeTerminalWithoutUsageKeepsBothTurnsUnknown(t *testing.T) {
 	}
 }
 
-func TestDashboardSplitUsagePreservesReportedTotal(t *testing.T) {
+func readSplitDashboard(t *testing.T, period string) acpmeta.AccountUsage {
+	t.Helper()
 	selection := cursor.CredentialSelection{Source: cursor.DefaultLogin, ID: "bound"}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch filepath.Base(r.URL.Path) {
 		case "GetMe":
 			_, _ = io.WriteString(w, `{"userId":1}`)
 		case "GetCurrentPeriodUsage":
-			_, _ = io.WriteString(w, `{"planUsage":{"autoPercentUsed":0,"apiPercentUsed":36.8,"totalPercentUsed":12}}`)
+			_, _ = io.WriteString(w, period)
 		case "GetPlanInfo":
 			_, _ = io.WriteString(w, `{"isMerged":false,"planInfo":{"planName":"Pro+"},"nextUpgrade":{"planName":"Ultra"}}`)
 		default:
@@ -1820,12 +1821,45 @@ func TestDashboardSplitUsagePreservesReportedTotal(t *testing.T) {
 	}}
 	client, ctx, _ := candidate(t, "", agentclient.HostCallbacks{}, func(o *cursor.Options) { o.Credential, o.Dashboard = selection, &dashboard })
 	usage, err := client.ReadAccountUsage(ctx)
-	if err != nil || usage.PlanName == nil || *usage.PlanName != "Pro+" || len(usage.Buckets) != 1 || len(usage.Buckets[0].Windows) != 3 {
-		t.Fatalf("usage = %+v, %v", usage, err)
+	if err != nil || usage.PlanName == nil || *usage.PlanName != "Pro+" {
+		t.Fatalf("read dashboard: %+v, %v", usage, err)
+	}
+	return usage
+}
+
+func TestDashboardNormalizesPeriodAndReportedPercentages(t *testing.T) {
+	usage := readSplitDashboard(t, `{"billingCycleStart":"2026-01-01T00:00:00Z","billingCycleEnd":"1769904000",
+	"planUsage":{"autoPercentUsed":" 0 ","apiPercentUsed":"36.8","totalPercentUsed":"12","used":10,"limit":10}}`)
+	if len(usage.Buckets) != 1 || len(usage.Buckets[0].Windows) != 3 {
+		t.Fatalf("usage = %+v", usage)
 	}
 	for i, window := range usage.Buckets[0].Windows {
+		if window.ResetAtUnixSeconds == nil || *window.ResetAtUnixSeconds != 1769904000 || window.DurationSeconds == nil || *window.DurationSeconds != 31*86400 {
+			t.Fatalf("wrong reset or period: %+v", window)
+		}
 		if window.Kind != []string{"primary", "secondary", "total"}[i] || window.Category != []string{"auto", "api", "total"}[i] || window.UsedPercent == nil || *window.UsedPercent != []float64{0, 36.8, 12}[i] {
 			t.Fatalf("window %d = %+v", i, window)
+		}
+	}
+}
+
+func TestDashboardMeteredPoolFallback(t *testing.T) {
+	usage := readSplitDashboard(t, `{"billingCycleStart":1769904000000,"billingCycleEnd":1767225600000,"planUsage":{"autoPercentUsed":"NaN","apiPercentUsed":" ","used":"45","limit":120}}`)
+	if len(usage.Buckets) != 1 || len(usage.Buckets[0].Windows) != 1 {
+		t.Fatalf("expected only the plan total: %+v", usage)
+	}
+	w := usage.Buckets[0].Windows[0]
+	if w.Category != "total" || w.UsedPercent == nil || *w.UsedPercent != 37.5 || w.ResetAtUnixSeconds != nil {
+		t.Fatalf("invalid metered pool fallback: %+v", w)
+	}
+	for _, period := range []string{
+		`{"planUsage":{"enabled":false,"autoPercentUsed":0,"totalPercentUsed":0,"used":0,"limit":1}}`,
+		`{"planUsage":{"totalPercentUsed":"Infinity","limit":0,"used":"3"}}`,
+		`{"planUsage":{"used":"-1","limit":50}}`,
+		`{"planUsage":{"used":1,"limit":" "}}`,
+	} {
+		if got := readSplitDashboard(t, period); len(got.Buckets) != 0 {
+			t.Errorf("invented capacity for %s: %+v", period, got)
 		}
 	}
 }

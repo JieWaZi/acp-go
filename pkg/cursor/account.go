@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -428,17 +429,24 @@ func (d Dashboard) read(ctx context.Context, selection CredentialSelection) (acp
 	}
 	usage.VerifiedSubject = expectedUser
 	var period struct {
-		// Start and End are Connect JSON int64 values, in milliseconds.
+		// Start is the beginning of the reported billing period.
 		Start json.RawMessage `json:"billingCycleStart"`
-		End   json.RawMessage `json:"billingCycleEnd"`
-		// Usage includes only the percentage slots that the provider returned.
+		// End is the next reset in Unix seconds, milliseconds or ISO 8601.
+		End json.RawMessage `json:"billingCycleEnd"`
+		// Usage contains only this member's plan allowance.
 		Usage struct {
+			// Enabled is false for inactive pools that still report zeros.
+			Enabled *bool `json:"enabled"`
 			// Auto reports the Cursor-model share.
-			Auto *float64 `json:"autoPercentUsed"`
+			Auto json.RawMessage `json:"autoPercentUsed"`
 			// API reports the external-model share.
-			API *float64 `json:"apiPercentUsed"`
-			// Total is authoritative for merged plans.
-			Total *float64 `json:"totalPercentUsed"`
+			API json.RawMessage `json:"apiPercentUsed"`
+			// Total is authoritative even if the base allowance looks exhausted.
+			Total json.RawMessage `json:"totalPercentUsed"`
+			// Used is the consumed base allowance when Total is missing.
+			Used json.RawMessage `json:"used"`
+			// Limit is the base allowance in the same units as Used.
+			Limit json.RawMessage `json:"limit"`
 		} `json:"planUsage"`
 	}
 	if err := post("GetCurrentPeriodUsage", &period); err != nil {
@@ -461,32 +469,45 @@ func (d Dashboard) read(ctx context.Context, selection CredentialSelection) (acp
 		// A partial decode of an optional response cannot decide the pool layout.
 		plan.Merged = false
 	}
-	var start, end = dashboardMillis(period.Start), dashboardMillis(period.End)
+	pool := period.Usage
+	if pool.Enabled != nil && !*pool.Enabled {
+		return usage, nil
+	}
+	total := dashboardNumber(pool.Total)
+	if total == nil {
+		used, limit := dashboardNumber(pool.Used), dashboardNumber(pool.Limit)
+		if used != nil && limit != nil && *limit > 0 {
+			percent := min(100, *used / *limit * 100)
+			total = &percent
+		}
+	}
+	start, end := dashboardMillis(period.Start), dashboardMillis(period.End)
 	var reset, duration *int64
-	if end != nil {
+	if end != nil && (start == nil || *end > *start) {
 		seconds := *end / 1000
 		reset = &seconds
-		if start != nil && *end > *start {
+		if start != nil && *end-*start >= 1000 {
 			elapsed := (*end - *start) / 1000
 			duration = &elapsed
 		}
 	}
 	var windows []acpmeta.AccountUsageWindow
 	add := func(kind, category string, value *float64) {
-		if value != nil && *value >= 0 {
-			windows = append(windows, acpmeta.AccountUsageWindow{Kind: kind, Category: category, UsedPercent: value, DurationSeconds: duration, ResetAtUnixSeconds: reset})
+		if value != nil {
+			percent := min(*value, 100)
+			windows = append(windows, acpmeta.AccountUsageWindow{Kind: kind, Category: category, UsedPercent: &percent, DurationSeconds: duration, ResetAtUnixSeconds: reset})
 		}
 	}
 	// Keep the existing primary/secondary slots for split plans. Cursor
 	// reports their combined consumption separately, not as a sum.
-	if !plan.Merged || period.Usage.Total == nil || *period.Usage.Total < 0 {
-		add("primary", "auto", period.Usage.Auto)
-		add("secondary", "api", period.Usage.API)
+	if !plan.Merged || total == nil {
+		add("primary", "auto", dashboardNumber(pool.Auto))
+		add("secondary", "api", dashboardNumber(pool.API))
 	}
 	if len(windows) == 0 {
-		add("primary", "total", period.Usage.Total)
+		add("primary", "total", total)
 	} else {
-		add("total", "total", period.Usage.Total)
+		add("total", "total", total)
 	}
 	if len(windows) > 0 {
 		usage.Buckets = []acpmeta.AccountUsageBucket{{ID: "cursor", Windows: windows}}
@@ -502,9 +523,29 @@ func cursorUserID(value json.Number) string {
 	return strconv.FormatUint(id, 10)
 }
 
+// A blank or malformed slot must not suppress other windows or invent 0% used.
+func dashboardNumber(raw json.RawMessage) *float64 {
+	value, err := strconv.ParseFloat(strings.TrimSpace(strings.Trim(string(raw), `"`)), 64)
+	if err != nil || value < 0 || math.IsNaN(value) || math.IsInf(value, 0) {
+		return nil
+	}
+	return &value
+}
+
 func dashboardMillis(raw json.RawMessage) *int64 {
-	value, err := strconv.ParseInt(strings.Trim(string(raw), `"`), 10, 64)
-	if err != nil || value < 0 {
+	text := strings.TrimSpace(strings.Trim(string(raw), `"`))
+	value, err := strconv.ParseInt(text, 10, 64)
+	if err != nil {
+		date, err := time.Parse(time.RFC3339Nano, text)
+		if err != nil {
+			return nil
+		}
+		value = date.UnixMilli()
+	} else if value >= 946684800 && value < 10_000_000_000 {
+		// Modern epoch seconds; Connect's normal int64 wire format is milliseconds.
+		value *= 1000
+	}
+	if value <= 0 || value > 253402300799999 {
 		return nil
 	}
 	return &value

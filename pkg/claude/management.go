@@ -450,7 +450,7 @@ func (c *Client) ReadAccountUsage(ctx context.Context) (acpmeta.AccountUsage, er
 			if row == nil {
 				return acpmeta.AccountUsage{}, errors.New("invalid Claude extra usage")
 			}
-			result.Buckets = append(result.Buckets, extraUsageBucket(*row))
+			result.Buckets = append(result.Buckets, legacyExtraUsageBucket(*row))
 		default:
 			row := decodeOptional[protocol.QuotaWindow](raw)
 			if row == nil {
@@ -465,12 +465,21 @@ func (c *Client) ReadAccountUsage(ctx context.Context) (acpmeta.AccountUsage, er
 	return result, nil
 }
 
+// Older extra_usage responses use both a fraction and percentage for the
+// same field. Amounts in a common unit avoid misreading 0.25 as 0.25%.
+func legacyExtraUsageBucket(row protocol.ExtraUsage) acpmeta.AccountUsageBucket {
+	if utilization := spendPercentage(row.Used, row.Limit, 0); utilization != nil {
+		row.Utilization = utilization
+	}
+	return extraUsageBucket(row)
+}
+
 func extraUsageBucket(row protocol.ExtraUsage) acpmeta.AccountUsageBucket {
 	extra := acpmeta.AccountUsageBucket{ID: "extra_usage", Windows: []acpmeta.AccountUsageWindow{}, Extra: &acpmeta.AccountUsageExtra{
 		Enabled: row.Enabled, Used: row.Used, Limit: row.Limit, Currency: row.Currency,
 	}}
 	if row.Utilization != nil {
-		extra.Windows = append(extra.Windows, acpmeta.AccountUsageWindow{Kind: "extra_usage", UsedPercent: row.Utilization})
+		extra.Windows = append(extra.Windows, acpmeta.AccountUsageWindow{Kind: "extra_usage", UsedPercent: acp.Ptr(min(100, max(0, *row.Utilization)))})
 	}
 	return extra
 }

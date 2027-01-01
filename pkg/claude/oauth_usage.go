@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -106,6 +107,31 @@ type oauthMoney struct {
 	Amount *json.Number `json:"amount_minor"`
 	// Currency names the unit of this amount when reported.
 	Currency *string `json:"currency"`
+	// Exponent counts decimal places of the minor unit, defaulting to two.
+	Exponent *int `json:"exponent"`
+}
+
+func (m oauthMoney) exponent() int {
+	if m.Exponent == nil {
+		return 2
+	}
+	return *m.Exponent
+}
+
+// Only the ratio enters the display. Keep both provider amounts exact.
+func spendPercentage(used, limit *json.Number, scale int) *float64 {
+	if used == nil || limit == nil {
+		return nil
+	}
+	u, err := used.Float64()
+	if err != nil || u < 0 {
+		return nil
+	}
+	l, err := limit.Float64()
+	if err != nil || l <= 0 {
+		return nil
+	}
+	return acp.Ptr(min(100, u*math.Pow10(scale)/l*100))
 }
 
 type oauthUsage struct {
@@ -232,8 +258,15 @@ func (data *oauthUsage) extraBucket() *acpmeta.AccountUsageBucket {
 		if spend.Used.Currency != nil && *currency != *spend.Used.Currency {
 			return nil
 		}
+		percent := spend.Percent
+		if percent == nil {
+			usedScale, limitScale := spend.Used.exponent(), limit.exponent()
+			if usedScale >= 0 && usedScale <= 6 && limitScale >= 0 && limitScale <= 6 {
+				percent = spendPercentage(spend.Used.Amount, limit.Amount, limitScale-usedScale)
+			}
+		}
 		bucket := extraUsageBucket(protocol.ExtraUsage{
-			Enabled: spend.Enabled, Used: spend.Used.Amount, Limit: limit.Amount, Currency: currency, Utilization: spend.Percent,
+			Enabled: spend.Enabled, Used: spend.Used.Amount, Limit: limit.Amount, Currency: currency, Utilization: percent,
 		})
 		bucket.Extra.Unit = acp.Ptr("amount_minor")
 		return &bucket
@@ -241,6 +274,6 @@ func (data *oauthUsage) extraBucket() *acpmeta.AccountUsageBucket {
 	if data.Extra == nil || (data.Extra.Enabled == nil && data.Extra.Limit == nil && data.Extra.Used == nil && data.Extra.Utilization == nil) {
 		return nil
 	}
-	bucket := extraUsageBucket(*data.Extra)
+	bucket := legacyExtraUsageBucket(*data.Extra)
 	return &bucket
 }

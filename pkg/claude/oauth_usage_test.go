@@ -141,6 +141,39 @@ func TestClaudeUsageRejectsRedirectAndRedactsErrors(t *testing.T) {
 	}
 }
 
+func TestClaudeUsageNormalizesSpendObservations(t *testing.T) {
+	for _, tc := range []struct {
+		// Name describes the source of the percentage.
+		Name string
+		// Payload is an OAuth usage response.
+		Payload string
+		// Want is utilization in percentage points.
+		Want float64
+	}{
+		{"legacy fraction", `{"extra_usage":{"is_enabled":true,"monthly_limit":10000,"used_credits":1250,"utilization":0.125}}`, 12.5},
+		{"legacy zero", `{"extra_usage":{"is_enabled":true,"monthly_limit":10000,"used_credits":0}}`, 0},
+		{"cap only", `{"spend":{"enabled":true,"used":{"amount_minor":1000,"currency":"EUR","exponent":3},"cap":{"money":{"amount_minor":400,"currency":"EUR","exponent":2}}}}`, 25},
+		{"reported percent", `{"spend":{"enabled":true,"percent":20,"used":{"amount_minor":100},"limit":{"amount_minor":400}}}`, 20},
+		{"over allowance", `{"extra_usage":{"monthly_limit":100,"used_credits":101}}`, 100},
+	} {
+		t.Run(tc.Name, func(t *testing.T) {
+			mockUsage(t, func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(tc.Payload))}, nil
+			})
+			client, _, ctx := startClientMode(t, agentclient.HostCallbacks{}, "unsupported-usage", func(o *claude.Options) {
+				o.ReadUsageToken = func(context.Context) (string, error) { return "fixture", nil }
+			})
+			u, err := client.ReadAccountUsage(ctx)
+			if err != nil || len(u.Buckets) != 1 || len(u.Buckets[0].Windows) != 1 {
+				t.Fatalf("lost allowance: %+v %v", u, err)
+			}
+			if got := u.Buckets[0].Windows[0].UsedPercent; got == nil || *got != tc.Want {
+				t.Fatalf("used percent %v, want %v", got, tc.Want)
+			}
+		})
+	}
+}
+
 func TestClaudeUsageMonthlySpend(t *testing.T) {
 	mockUsage(t, func(*http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{
