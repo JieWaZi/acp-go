@@ -282,6 +282,7 @@ func (s *session) deliver() {
 		s.deliveries = s.deliveries[1:]
 		if len(d.terminal) > 0 {
 			for _, inv := range d.terminal {
+				s.completeContextLocked(inv)
 				s.finalizeOutcomeLocked(inv)
 			}
 			for _, inv := range d.terminal {
@@ -347,6 +348,47 @@ func (s *session) observationDeadlineLocked(now time.Time) time.Time {
 		break
 	}
 	return deadline
+}
+
+// completeContextLocked lets the cheap context reply overlap observer delivery.
+// Do not hold the ingress lock, extend a slow delivery, or mutate a published
+// receipt. A timeout leaves the marked estimate and accounting untouched.
+func (s *session) completeContextLocked(inv *invocation) {
+	current := &inv.outcome.ContextUsage
+	if inv.summary == nil || (!current.Estimated && current.UsedTokens != nil && current.WindowTokens != nil) {
+		return
+	}
+	deadline := inv.sealedAt.Add(min(50*time.Millisecond, s.client.options.ObservationTimeout))
+	var snapshot agentclient.ContextUsage
+	select {
+	case snapshot = <-inv.summary:
+	default:
+		if !time.Now().Before(deadline) {
+			return
+		}
+		s.mu.Unlock()
+		timer := time.NewTimer(time.Until(deadline))
+		select {
+		case snapshot = <-inv.summary:
+		case <-timer.C:
+		case <-s.ctx.Done():
+		}
+		timer.Stop()
+		s.mu.Lock()
+	}
+	if snapshot.UsedTokens != nil {
+		current.UsedTokens = snapshot.UsedTokens
+		current.Estimated = false
+		if b := inv.outcome.Compaction; b != nil && b.TokensAfter == 0 {
+			b.TokensAfter = *snapshot.UsedTokens
+		}
+	}
+	if snapshot.WindowTokens != nil {
+		current.WindowTokens = snapshot.WindowTokens
+	}
+	if usage := inv.outcome.Turn.Usage; usage != nil {
+		usage.ContextKnown = current.UsedTokens != nil && current.WindowTokens != nil
+	}
 }
 
 func (s *session) finalizeOutcomeLocked(inv *invocation) {

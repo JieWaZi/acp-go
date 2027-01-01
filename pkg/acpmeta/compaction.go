@@ -12,6 +12,8 @@ const (
 
 // ContextCompaction carries a native transition. Empty status means confirmed completion.
 type ContextCompaction struct {
+	// ID correlates progress and completion within one native invocation.
+	ID string `json:"id,omitempty"`
 	// Status distinguishes progress and unsuccessful endings from a completed boundary.
 	Status string `json:"status,omitempty"`
 	// TokensBefore is context occupancy before summarization.
@@ -23,6 +25,9 @@ type ContextCompaction struct {
 // Notification carries no summary or prompt text and does not synthesize a tool.
 func (c ContextCompaction) Notification(id acp.SessionId) acp.SessionNotification {
 	fields := map[string]any{}
+	if c.ID != "" && len(c.ID) <= 512 {
+		fields["id"] = c.ID
+	}
 	if c.Status != "" {
 		fields["status"] = c.Status
 	}
@@ -41,6 +46,10 @@ func ReadContextCompaction(note acp.SessionNotification) (ContextCompaction, boo
 	if !ok || note.Update.SessionInfoUpdate == nil {
 		return ContextCompaction{}, false
 	}
+	id, _ := fields["id"].(string)
+	if len(id) > 512 {
+		return ContextCompaction{}, false
+	}
 	status, _ := fields["status"].(string)
 	switch status {
 	case "", CompactionRunning, CompactionFailed, CompactionCancelled:
@@ -49,5 +58,5 @@ func ReadContextCompaction(note acp.SessionNotification) (ContextCompaction, boo
 	}
 	before, _ := usageInteger(fields["tokensBefore"])
 	after, _ := usageInteger(fields["tokensAfter"])
-	return ContextCompaction{Status: status, TokensBefore: before, TokensAfter: after}, true
+	return ContextCompaction{ID: id, Status: status, TokensBefore: before, TokensAfter: after}, true
 }

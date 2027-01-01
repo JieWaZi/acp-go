@@ -7,6 +7,9 @@ const AccountUsageMethod = "_account/usage"
 
 // AccountUsage contains the quota buckets returned by one native read.
 type AccountUsage struct {
+	// VerifiedSubject is local cache evidence from the identity check immediately
+	// preceding a quota read. It never crosses the ACP or product JSON boundary.
+	VerifiedSubject string `json:"-"`
 	// PlanName is the native subscription tier, when explicitly reported.
 	PlanName *string `json:"plan_name,omitempty"`
 	// Available is set only when the native provider reports quota availability.

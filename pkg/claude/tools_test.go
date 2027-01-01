@@ -77,3 +77,15 @@ func TestClaudeToolStreamAndResults(t *testing.T) {
 		t.Fatalf("results = %+v", finished)
 	}
 }
+
+func TestContextControlReachesTerminalReceipt(t *testing.T) {
+	client, _, ctx := startMode(t, agentclient.HostCallbacks{Observe: func(context.Context, agentclient.Scope, acp.SessionNotification) error { return nil }}, "tool-projection", nil)
+	result := receive(t, ctx, launchPrompt(t, client, ctx, "edit"))
+	if result.Outcome == nil {
+		t.Fatal("missing receipt")
+	}
+	u := result.Outcome.ContextUsage
+	if u.UsedTokens == nil || *u.UsedTokens != 17 || u.WindowTokens == nil || *u.WindowTokens != 1000 || u.Estimated {
+		t.Fatalf("missing native context receipt: %+v", u)
+	}
+}

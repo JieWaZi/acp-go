@@ -41,3 +41,14 @@ func (c *CreditsClass) UnmarshalJSON(data []byte) error {
 	*c = CreditsClass(wire.credits)
 	return nil
 }
+
+// UnmarshalJSON 兼容旧版 skills/list 省略 enabled 的条目，只有显式禁用才隐藏。
+func (s *SkillElement) UnmarshalJSON(data []byte) error {
+	type skill SkillElement
+	entry := skill{Enabled: true}
+	if err := json.Unmarshal(data, &entry); err != nil {
+		return err
+	}
+	*s = SkillElement(entry)
+	return nil
+}

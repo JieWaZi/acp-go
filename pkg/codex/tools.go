@@ -157,9 +157,11 @@ func externalTool(call *acp.SessionUpdateToolCall, item protocol.ThreadItem) {
 		call.RawInput = item.Arguments
 	}
 	// Keep the complete provider output, including non-text media and structured
-	// data. Only project text blocks to the visible ACP content collection.
+	// data. Bound the redundant text preview so it cannot double a large frame.
+	remaining := 16 << 10
 	text := func(body string) {
-		if body != "" {
+		if body != "" && len(body) <= remaining {
+			remaining -= len(body)
 			call.Content = append(call.Content, acp.ToolContent(acp.TextBlock(body)))
 		}
 	}
@@ -182,6 +184,9 @@ func externalTool(call *acp.SessionUpdateToolCall, item protocol.ThreadItem) {
 		}
 	case len(item.Output) != 0:
 		call.RawOutput = item.Output
+		if len(item.Output) > remaining {
+			return
+		}
 		if item.Output[0] == '"' {
 			var body string
 			if json.Unmarshal(item.Output, &body) == nil {
@@ -192,6 +197,9 @@ func externalTool(call *acp.SessionUpdateToolCall, item protocol.ThreadItem) {
 		}
 	}
 	for _, raw := range parts {
+		if len(raw) > remaining {
+			continue
+		}
 		var part struct {
 			// Type distinguishes text from media and opaque resources.
 			Type string `json:"type"`

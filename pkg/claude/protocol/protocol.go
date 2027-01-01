@@ -179,6 +179,10 @@ type SystemInitMessage struct {
 	PermissionMode string `json:"permissionMode"`
 	// Tools lists the tools available to this session.
 	Tools []string `json:"tools"`
+	// SlashCommands enumerates invocable command tokens, including skills.
+	SlashCommands []string `json:"slash_commands,omitempty"`
+	// Skills lists the native invocable skill names. An omitted list is unknown.
+	Skills []string `json:"skills,omitempty"`
 	// TerminalSlashCommands identifies commands available only in the native terminal.
 	TerminalSlashCommands []string `json:"terminal_slash_commands,omitempty"`
 	// MCPServers contains native MCP connection statuses.
@@ -253,6 +257,10 @@ type SystemMessage struct {
 	Status json.RawMessage `json:"status,omitempty"`
 	// State reports the session lifecycle state.
 	State string `json:"state,omitempty"`
+	// SlashCommands replaces command names on a native catalog update.
+	SlashCommands []string `json:"slash_commands,omitempty"`
+	// Skills identifies skill names in the updated catalog.
+	Skills []string `json:"skills,omitempty"`
 	// Commands contains the complete command list from commands_changed.
 	Commands []SlashCommand `json:"commands,omitempty"`
 	// Data holds the original event for compatibility.
@@ -293,6 +301,8 @@ type TaskMessage struct {
 
 // AssistantMessage 是完成或组装后的 assistant 消息。
 type AssistantMessage struct {
+	// ContextUsage preserves optional native occupancy without decoding the full frame again.
+	ContextUsage json.RawMessage `json:"context_usage,omitempty"`
 	// Supersedes identifies earlier native frames retracted by a fallback.
 	Supersedes []string `json:"supersedes,omitempty"`
 	// Aborted reports that the native stream stopped mid-block.
@@ -339,6 +349,8 @@ type UserMessage struct {
 
 // ResultMessage is the native query invocation outcome.
 type ResultMessage struct {
+	// ContextUsage preserves optional native occupancy without decoding the full frame again.
+	ContextUsage json.RawMessage `json:"context_usage,omitempty"`
 	// TurnIdentity carries native input correlation on this frame.
 	TurnIdentity
 	// TerminalReason carries the native stop cause independently of the result subtype.
@@ -430,6 +442,8 @@ type UsageDelta struct {
 
 // ModelUsage 是 result.modelUsage 中单模型的累计用量。
 type ModelUsage struct {
+	// CanonicalModel maps provider-specific aliases to the responding model.
+	CanonicalModel string `json:"canonicalModel,omitempty"`
 	// CompleteCounters records presence of the four query-pipeline token components.
 	CompleteCounters bool `json:"-"`
 	// KnownCounters preserves which individual native token components exist.

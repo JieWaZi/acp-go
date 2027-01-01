@@ -182,9 +182,14 @@ func parseAntigravityUsage(data []byte, requestedAt time.Time) (acpmeta.AccountU
 		// Some releases print a notice before the single-line command result.
 		for line := range bytes.Lines(data) {
 			var candidate antigravityUsageAnswer
-			if json.Unmarshal(line, &candidate) == nil && candidate.Command.Name == "usage" {
+			if json.Unmarshal(line, &candidate) != nil {
+				continue
+			}
+			if candidate.NumTurns > 0 || strings.TrimSpace(candidate.ConversationID) != "" || len(candidate.DeniedActions) > 0 {
+				return acpmeta.AccountUsage{}, acp.NewMethodNotFound(acpmeta.AccountUsageMethod)
+			}
+			if candidate.Command.Name == "usage" {
 				answer = candidate
-				break
 			}
 		}
 	}

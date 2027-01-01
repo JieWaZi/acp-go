@@ -5,6 +5,7 @@ go 1.25.8
 require (
 	github.com/JieWaZi/acp-go-sdk v0.13.6-0.20261106052225-bbb4e22da7a0
 	github.com/pelletier/go-toml/v2 v2.2.4
+	gopkg.in/yaml.v3 v3.0.1
 )
 
 require (

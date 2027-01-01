@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/JieWaZi/acp-go/pkg/acpmeta"
+	"github.com/JieWaZi/acp-go/pkg/codex/protocol"
 )
 
 func TestOptionalCacheWriteDeltaUsesNativeDefaultAndPreservesPresence(t *testing.T) {
@@ -182,10 +183,19 @@ func TestCodexUnchangedSpendUsesNewestContextOnly(t *testing.T) {
 	counts := func(n int64) *tokenCounters {
 		return &tokenCounters{Input: pointer(n - 10), Read: pointer(int64(2)), Output: pointer(int64(10)), Reasoning: pointer(int64(3)), Context: pointer(n)}
 	}
-	u.capture(tokenSnapshot{Last: counts(150), Total: counts(150)})
+	u.model = "one"
+	u.capture(tokenSnapshot{Last: counts(150), Total: counts(150), Window: pointer(int64(1000))})
 	u.capture(tokenSnapshot{Last: counts(30), Total: counts(150)})
+	if value(u.contextUsage.WindowTokens) != 1000 {
+		t.Fatal("partial update erased window")
+	}
 	if value(u.usage.InputTokens) != 138 || value(u.usage.OutputTokens) != 10 || value(u.contextUsage.UsedTokens) != 30 {
 		t.Fatal("context was charged")
+	}
+	u.reroute("two")
+	u.capture(tokenSnapshot{Last: counts(35), Total: counts(150)})
+	if u.contextUsage.WindowTokens != nil {
+		t.Fatal("copied the previous model's window")
 	}
 }
 
@@ -199,8 +209,8 @@ func TestFreshThreadAndConfirmedCompactionReset(t *testing.T) {
 		if u.usageGap == fresh {
 			t.Fatalf("fresh=%t gap=%t", fresh, u.usageGap)
 		}
-		u.beginCompaction()
-		u.compactionEnded = true
+		u.observeCompaction(protocol.ThreadItem{ID: "a"}, false)
+		u.observeCompaction(protocol.ThreadItem{ID: "a"}, true)
 		u.capture(tokenSnapshot{Last: counts(30), Total: counts(30)})
 		u.capture(tokenSnapshot{Last: counts(30), Total: counts(30)})
 		if value(u.usage.InputTokens) != 156 || value(u.usage.OutputTokens) != 20 || value(u.usage.CacheReadTokens) != 4 {
@@ -224,14 +234,34 @@ func TestCompactionDiscardsStaleOccupancyWithoutLosingSpend(t *testing.T) {
 	counts := &tokenCounters{Input: pointer(int64(24)), Read: pointer(int64(2)), Output: pointer(int64(2)), Reasoning: pointer(int64(1)), Context: pointer(int64(26))}
 	var u turnUsage
 	u.capture(tokenSnapshot{Last: counts, Total: counts, Window: pointer(int64(100))})
-	u.beginCompaction()
-	u.finishCompaction()
+	u.observeCompaction(protocol.ThreadItem{ID: "a"}, false)
+	u.observeCompaction(protocol.ThreadItem{ID: "a"}, true)
 	if u.contextUsage.UsedTokens != nil || u.previous.used != 0 || value(u.previous.total.Context) != 26 || value(u.usage.InputTokens) != 22 {
 		t.Fatal("old context survived or spend changed")
 	}
 	u.capture(tokenSnapshot{Last: &tokenCounters{Context: pointer(int64(12))}, Total: counts, Window: pointer(int64(100))})
-	u.finishCompaction()
+	u.observeCompaction(protocol.ThreadItem{ID: "a"}, true)
 	if value(u.contextUsage.UsedTokens) != 12 {
 		t.Fatal("legacy duplicate erased newer occupancy")
+	}
+}
+
+func TestCompactionCanResetAtFollowingTurn(t *testing.T) {
+	counts := func(n int64) *tokenCounters {
+		return &tokenCounters{Input: pointer(n - 10), Read: pointer(int64(2)), Output: pointer(int64(10)), Reasoning: pointer(int64(3)), Context: pointer(n)}
+	}
+	first := turnUsage{fresh: true}
+	first.capture(tokenSnapshot{Last: counts(180), Total: counts(180)})
+	first.observeCompaction(protocol.ThreadItem{ID: "a"}, false)
+	first.observeCompaction(protocol.ThreadItem{ID: "a"}, true)
+	next := turnUsage{previous: first.previous}
+	next.capture(tokenSnapshot{Last: counts(30), Total: counts(30)})
+	next.capture(tokenSnapshot{Last: counts(40), Total: &tokenCounters{Input: pointer(int64(50)), Read: pointer(int64(4)), Output: pointer(int64(20)), Reasoning: pointer(int64(6)), Context: pointer(int64(70))}})
+	if next.usage == nil || value(next.usage.InputTokens) != 46 || value(next.usage.OutputTokens) != 20 || next.usageGap {
+		t.Fatalf("new native epoch lost: %+v", next.usage)
+	}
+	next.capture(tokenSnapshot{Last: counts(30), Total: counts(30)})
+	if value(next.usage.InputTokens) != 46 {
+		t.Fatalf("accepted a second reset: %+v", next.usage)
 	}
 }

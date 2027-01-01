@@ -108,8 +108,14 @@ func (s *session) systemLocked(m *protocol.SystemMessage) {
 			s.signalLocked()
 		}
 	case "commands_changed":
-		s.initialization.Commands = slices.Clone(m.Commands)
-		s.announceCommandsLocked()
+		if m.SlashCommands != nil || m.Skills != nil {
+			s.init.SlashCommands = m.SlashCommands
+			s.init.Skills = m.Skills
+		}
+		if m.Commands != nil {
+			s.initialization.Commands = slices.Clone(m.Commands)
+			s.announceCommandsLocked()
+		}
 	case "compact_boundary", "status":
 		s.observeCompactionLocked(m)
 	case "thinking_tokens":
@@ -132,7 +138,7 @@ func (s *session) announceCommandsLocked() {
 	terminal := s.init.TerminalSlashCommands
 	for _, cmd := range s.initialization.Commands {
 		name := strings.TrimPrefix(cmd.Name, "/")
-		if name == "" || slices.Contains(terminal, name) || slices.Contains(terminal, "/"+name) || name == "exit" || name == "quit" {
+		if terminalOnly(name, terminal) {
 			continue
 		}
 		command := acp.AvailableCommand{Name: name, Description: cmd.Description}
@@ -236,8 +242,9 @@ func (s *session) resultLocked(m *protocol.ResultMessage) {
 	if s.settings.observeFast(m.FastModeState, m.FastModeDisabledReason) {
 		s.announceSettingsLocked()
 	}
-	if inv.outcome.ContextUsage.WindowTokens == nil && inv.model != "" && m.ModelUsage[inv.model].ContextWindow > 0 {
-		inv.outcome.ContextUsage.WindowTokens = acp.Ptr(m.ModelUsage[inv.model].ContextWindow)
+	s.applyContextLocked(inv, m)
+	if window := resultWindow(m.ModelUsage, s.init.Model, inv.model); window > 0 && inv.outcome.ContextUsage.WindowTokens == nil {
+		inv.outcome.ContextUsage.WindowTokens = acp.Ptr(window)
 	}
 	inv.outcome.Turn.Usage = s.counters.final(inv, m, usage)
 	reason, failure := resultReason(m, inv)
@@ -278,7 +285,9 @@ func (s *session) resultLocked(m *protocol.ResultMessage) {
 		s.faultAndStopLocked(errors.New("Claude did not acknowledge the legacy host input"))
 		return
 	}
-	s.refreshContextLocked()
+	if usage := inv.outcome.ContextUsage; usage.Estimated || usage.UsedTokens == nil || usage.WindowTokens == nil {
+		s.refreshContextLocked(inv)
+	}
 }
 
 func nativeFailed(m *protocol.ResultMessage) bool {
@@ -337,7 +346,9 @@ func (s *session) assistantLocked(m *protocol.AssistantMessage) {
 	if inv.model != "" && m.Message.Model != "" && inv.model != m.Message.Model {
 		inv.outcome.ContextUsage = agentclient.ContextUsage{}
 	}
-	inv.model = m.Message.Model
+	if m.Message.Model != "" {
+		inv.model = m.Message.Model
+	}
 	if m.Message.Usage != nil {
 		inv.recordUsage(m.Message.ID, m.Message.Model, reportedUsage(*m.Message.Usage))
 	}
@@ -358,12 +369,12 @@ func (s *session) assistantLocked(m *protocol.AssistantMessage) {
 		return
 	}
 	for _, block := range m.Message.Content {
-		switch block.Type {
-		case "text":
+		switch {
+		case block.Type == "text":
 			s.completeAssistantBlockLocked(inv, frame, block.Text, false, m.Aborted)
-		case "thinking":
+		case block.Type == "thinking":
 			s.completeAssistantBlockLocked(inv, frame, block.Thinking, true, m.Aborted)
-		case "tool_use", "server_tool_use", "mcp_tool_use":
+		case toolUseBlock(block.Type):
 			s.assistantToolLocked(inv, block)
 		default:
 			s.assistantResultLocked(toolOwner{scope: inv.scope}, block)
@@ -397,7 +408,9 @@ func (s *session) streamLocked(m *protocol.StreamEventMessage) {
 		if inv.model != "" && e.Message.Model != "" && inv.model != e.Message.Model {
 			inv.outcome.ContextUsage = agentclient.ContextUsage{}
 		}
-		inv.model = e.Message.Model
+		if e.Message.Model != "" {
+			inv.model = e.Message.Model
+		}
 		inv.output.beginRequest(e.Message.ID)
 		if e.Message.Usage != nil {
 			inv.recordUsage(e.Message.ID, e.Message.Model, reportedUsage(*e.Message.Usage))
@@ -414,12 +427,13 @@ func (s *session) streamLocked(m *protocol.StreamEventMessage) {
 		if e.ContentBlock == nil {
 			return
 		}
-		switch block := *e.ContentBlock; block.Type {
-		case "tool_use", "server_tool_use", "mcp_tool_use":
+		block := *e.ContentBlock
+		switch {
+		case toolUseBlock(block.Type):
 			s.assistantToolLocked(inv, block)
-		case "text":
+		case block.Type == "text":
 			s.assistantDeltaLocked(inv, e.Index, block.Text, false)
-		case "thinking":
+		case block.Type == "thinking":
 			s.assistantDeltaLocked(inv, e.Index, block.Thinking, true)
 		}
 	case "content_block_delta":
@@ -461,7 +475,12 @@ func (s *session) textLocked(inv *invocation, id, text string, thinking, complet
 func (s *session) applyContextLocked(inv *invocation, m protocol.Message) {
 	// Estimate from the latest root request, not the sum of all requests.
 	// Output and reasoning are not inputs to this context reading.
-	if a, ok := m.(*protocol.AssistantMessage); ok {
+	var raw json.RawMessage
+	switch a := m.(type) {
+	case *protocol.ResultMessage:
+		raw = a.ContextUsage
+	case *protocol.AssistantMessage:
+		raw = a.ContextUsage
 		if a.ParentToolUseID != nil || a.AgentID != "" {
 			return
 		}
@@ -473,39 +492,80 @@ func (s *session) applyContextLocked(inv *invocation, m protocol.Message) {
 			}
 		}
 	}
-	value := decodeOptional[struct {
-		Context *struct {
-			Used   *int64 `json:"total_tokens"`
-			Window *int64 `json:"raw_max_tokens"`
-		} `json:"context_usage"`
-	}](m.RawJSON())
-	if value == nil || value.Context == nil {
+	if len(raw) == 0 {
 		return
 	}
-	if value.Context.Used != nil && *value.Context.Used > 0 {
+	value := decodeOptional[struct {
+		// Used is the current occupancy, including a measured zero.
+		Used *int64 `json:"total_tokens"`
+		// Window is the full context size before reserved tokens.
+		Window *int64 `json:"raw_max_tokens"`
+		// Max is the usable limit on older versions.
+		Max *int64 `json:"max_tokens"`
+	}](raw)
+	if value == nil {
+		return
+	}
+	if value.Used != nil && *value.Used >= 0 {
 		inv.outcome.ContextUsage.Estimated = false
-		inv.outcome.ContextUsage.UsedTokens = value.Context.Used
+		inv.outcome.ContextUsage.UsedTokens = value.Used
 	}
-	if value.Context.Window != nil && *value.Context.Window > 0 {
-		inv.outcome.ContextUsage.WindowTokens = value.Context.Window
+	if value.Window == nil || *value.Window <= 0 {
+		value.Window = value.Max
 	}
+	if value.Window != nil && *value.Window > 0 {
+		inv.outcome.ContextUsage.WindowTokens = value.Window
+	}
+}
+
+// resultWindow selects the main response model even when sidechains report
+// larger windows. A compatible exact init key disambiguates [1m] variants.
+func resultWindow(rows map[string]protocol.ModelUsage, init, response string) int64 {
+	base := func(name string) string { return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(name)), "[1m]") }
+	if response == "" {
+		response = init
+	}
+	if init != "" && base(init) == base(response) && rows[init].ContextWindow > 0 {
+		return rows[init].ContextWindow
+	}
+	var matched, largest int64
+	for name, row := range rows {
+		if name == "" || strings.TrimSpace(name) != name {
+			continue
+		}
+		largest = max(largest, row.ContextWindow)
+		if response != "" && (base(name) == base(response) || base(row.CanonicalModel) == base(response)) {
+			matched = max(matched, row.ContextWindow)
+		}
+	}
+	if matched > 0 {
+		return matched
+	}
+	if strings.HasSuffix(strings.ToLower(response), "[1m]") || base(init) == base(response) && strings.HasSuffix(strings.ToLower(init), "[1m]") {
+		return 1000000
+	}
+	return largest
 }
 
 // refreshContextLocked follows Claude's cheap summary control. It publishes
 // session context only while the completed native epoch still owns it.
-func (s *session) refreshContextLocked() {
+func (s *session) refreshContextLocked(inv *invocation) {
 	if !s.open || s.client.host.Observe == nil || s.closing || s.nativeQueued > 0 || len(s.sent) > 0 || s.contextReading {
 		return
 	}
 	epoch := s.epoch
+	summary := make(chan agentclient.ContextUsage, 1)
+	inv.summary = summary
 	s.contextReading = true
 	s.taskLocked(func() {
-		defer func() { s.mu.Lock(); s.contextReading = false; s.mu.Unlock() }()
+		defer func() { s.mu.Lock(); s.contextReading = false; s.mu.Unlock(); close(summary) }()
 		ctx, cancel := context.WithTimeout(s.ctx, 2*time.Second)
 		defer cancel()
 		request := struct {
+			// Subtype selects the native context report.
 			Subtype string `json:"subtype"`
-			Detail  string `json:"detail"`
+			// Detail avoids the full category breakdown.
+			Detail string `json:"detail"`
 		}{Subtype: "get_context_usage", Detail: "summary"}
 		check := func() error {
 			if err := s.guardSessionLocked(); err != nil {
@@ -516,35 +576,43 @@ func (s *session) refreshContextLocked() {
 			}
 			return nil
 		}
-		_ = s.wire.call(ctx, request, nil, func() error {
+		// The caller owns the one-shot channel. Decode the reply here rather
+		// than sending from a reader callback that may outlive cancellation.
+		var value struct {
+			// Used is the CLI's measured occupancy after the turn.
+			Used *int64 `json:"totalTokens"`
+			// Window is the unreserved window.
+			Window *int64 `json:"rawMaxTokens"`
+			// Max is the older usable limit.
+			Max *int64 `json:"maxTokens"`
+		}
+		if err := s.wire.call(ctx, request, &value, func() error {
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			return check()
-		}, func(raw json.RawMessage) {
-			value := decodeOptional[struct {
-				Used   *int64 `json:"totalTokens"`
-				Window *int64 `json:"rawMaxTokens"`
-			}](raw)
-			if value == nil {
-				return
-			}
-			if value.Used != nil && *value.Used < 0 {
-				value.Used = nil
-			}
-			if value.Window != nil && *value.Window <= 0 {
-				value.Window = nil
-			}
-			if value.Used == nil && value.Window == nil {
-				return
-			}
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			if check() != nil {
-				return
-			}
-			snapshot := agentclient.ContextUsage{UsedTokens: value.Used, WindowTokens: value.Window}
-			s.sessionUpdateLocked(usageUpdate(snapshot), map[string]any{"claude.context_usage": snapshot})
-		})
+		}, nil); err != nil {
+			return
+		}
+		if value.Used != nil && *value.Used < 0 {
+			value.Used = nil
+		}
+		if value.Window == nil || *value.Window <= 0 {
+			value.Window = value.Max
+		}
+		if value.Window != nil && *value.Window <= 0 {
+			value.Window = nil
+		}
+		if value.Used == nil && value.Window == nil {
+			return
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if check() != nil {
+			return
+		}
+		snapshot := agentclient.ContextUsage{UsedTokens: value.Used, WindowTokens: value.Window}
+		summary <- snapshot
+		s.sessionUpdateLocked(usageUpdate(snapshot), map[string]any{"claude.context_usage": snapshot})
 	})
 }
 
@@ -560,12 +628,15 @@ func usageUpdate(ctx agentclient.ContextUsage) acp.SessionUpdate {
 }
 
 func promptContent(prompt []acp.ContentBlock) (json.RawMessage, error) {
+	// Claude consumes the trailing text block. Keep the user's leading
+	// slash command and join any later ACP context without dropping images.
 	blocks := make([]protocol.ContentBlock, 0, len(prompt))
+	var texts []string
 	for _, b := range prompt {
 		switch {
 		case b.Text != nil:
 			if b.Text.Text != "" {
-				blocks = append(blocks, protocol.ContentBlock{Type: "text", Text: b.Text.Text})
+				texts = append(texts, b.Text.Text)
 			}
 		case b.Image != nil:
 			switch b.Image.MimeType {
@@ -578,13 +649,16 @@ func promptContent(prompt []acp.ContentBlock) (json.RawMessage, error) {
 				return nil, errors.New("unsupported Claude image MIME type")
 			}
 		case b.ResourceLink != nil:
-			blocks = append(blocks, protocol.ContentBlock{Type: "text", Text: b.ResourceLink.Name + " (" + b.ResourceLink.Uri + ")"})
+			texts = append(texts, b.ResourceLink.Name+" ("+b.ResourceLink.Uri+")")
 		case b.Resource != nil && b.Resource.Resource.TextResourceContents != nil:
 			resource := b.Resource.Resource.TextResourceContents
-			blocks = append(blocks, protocol.ContentBlock{Type: "text", Text: resource.Uri + "\n" + resource.Text})
+			texts = append(texts, resource.Uri+"\n"+resource.Text)
 		default:
 			return nil, errors.New("unsupported Claude prompt content")
 		}
+	}
+	if len(texts) > 0 {
+		blocks = append(blocks, protocol.ContentBlock{Type: "text", Text: strings.Join(texts, "\n")})
 	}
 	if len(blocks) == 0 {
 		return nil, errors.New("Claude prompt is empty")

@@ -12,6 +12,8 @@ import (
 
 // Protocol describes observed deviations at specific ACP boundaries.
 type Protocol struct {
+	// SkillDescription identifies a provider-confirmed skill among ACP commands.
+	SkillDescription func(acp.AvailableCommand) (string, bool)
 	// PrepareInitialize advertises a provider's documented client capability.
 	PrepareInitialize func(*acp.InitializeRequest)
 	// ValidateInitialize verifies the selected native protocol before publication.

@@ -9,6 +9,7 @@ import (
 
 	acp "github.com/JieWaZi/acp-go-sdk"
 	"github.com/JieWaZi/acp-go/pkg/acpmeta"
+	"github.com/JieWaZi/acp-go/pkg/skillcatalog"
 )
 
 const (
@@ -19,6 +20,8 @@ const (
 
 // session is a single confirmed native session generation.
 type session struct {
+	// skills is nil until a typed command list is observed on this generation.
+	skills []skillcatalog.Skill
 	// id becomes known only after an exact native binding.
 	id acp.SessionId
 	// cwd is the bound native workspace used by optional provider evidence readers.
@@ -659,4 +662,15 @@ func mcpMetadata(meta map[string]any, requested int) map[string]any {
 	}
 	result[mcpObservationKey] = MCPObservation{Requested: requested, Status: status}
 	return result
+}
+
+// SessionSkills reads the latest complete catalog for this native generation.
+func (c *Client) SessionSkills(ctx context.Context, id acp.SessionId) ([]skillcatalog.Skill, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s := c.sessions[id]
+	if ctx.Err() != nil || c.closed || c.unusable || s == nil || s.skills == nil {
+		return nil, false
+	}
+	return slices.Clone(s.skills), true
 }

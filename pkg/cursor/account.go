@@ -426,6 +426,7 @@ func (d Dashboard) read(ctx context.Context, selection CredentialSelection) (acp
 	if cursorUserID(identity.UserID) != expectedUser {
 		return usage, ErrQuotaCredential
 	}
+	usage.VerifiedSubject = expectedUser
 	var period struct {
 		// Start and End are Connect JSON int64 values, in milliseconds.
 		Start json.RawMessage `json:"billingCycleStart"`

@@ -75,10 +75,7 @@ type turn struct {
 	autonomous bool
 	// compact distinguishes native compaction from a user prompt.
 	compact bool
-	// compactionStarted prevents duplicate progress on replay.
-	compactionStarted bool
-	// compacted folds the legacy notification and canonical item into one boundary.
-	compacted bool
+
 	// writing is the linearized decision to allow native write.
 	writing bool
 	// tierRevision is the last native tier report when this turn allowed its write.
@@ -135,6 +132,8 @@ type earlyTurn struct {
 }
 
 type earlyFrame struct {
+	// compaction freezes an already folded notice instead of reapplying it on bind.
+	compaction *acpmeta.ContextCompaction
 	// method names the native notification.
 	method string
 	// turnID prevents another candidate's observations from reaching the bound owner.
@@ -373,6 +372,9 @@ func (c *Client) bindTurnLocked(t *turn, id string) {
 	early := t.early
 	candidate := t.earlyTurns[id]
 	if candidate != nil {
+		if t.earlyUsageID == "" && t.session.usageCheckpoint == t.previous && candidate.usage.previous != nil && candidate.usage.previous.resetPending {
+			t.session.usageCheckpoint = candidate.usage.previous
+		}
 		t.turnUsage = candidate.usage
 		if candidate.modelUnavailable {
 			t.outcome.Unavailable = append(t.outcome.Unavailable, acpmeta.ReceiptUsageModelUnavailable)
@@ -394,7 +396,11 @@ func (c *Client) bindTurnLocked(t *turn, id string) {
 	c.syncUsageLocked(t, true)
 	for _, frame := range early {
 		if frame.turnID == id {
-			c.receiveLocked(frame.method, frame.params)
+			if frame.compaction != nil {
+				c.publishCompactionLocked(t, frame.compaction)
+			} else {
+				c.receiveLocked(frame.method, frame.params)
+			}
 		}
 	}
 	if candidate != nil && candidate.terminal != nil {

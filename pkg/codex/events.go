@@ -162,7 +162,7 @@ func (c *Client) receiveLocked(method string, raw json.RawMessage) {
 	case "turn/completed":
 		c.captureTerminalLocked(t, event.Turn)
 	case "thread/compacted":
-		c.compactedLocked(t)
+		c.observeCompactionLocked(t, protocol.ThreadItem{}, true)
 	case "thread/tokenUsage/updated":
 		var update tokenUsageEvent
 		if json.Unmarshal(raw, &update) == nil {
@@ -254,59 +254,97 @@ func messageMeta(id, phase string, complete bool, replacement *string) map[strin
 	return acpmeta.WithMessageInfo(meta, acpmeta.MessageInfo{Phase: phase, Complete: complete, Source: source, ReplacementText: replacement})
 }
 
-func (t *turnUsage) beginCompaction() {
-	if t.compaction != nil || t.compactionEnded {
-		return
+// observeCompaction folds both canonical item events and the legacy anonymous
+// confirmation. The returned copy freezes the sizes at that point in wire order.
+func (t *turnUsage) observeCompaction(item protocol.ThreadItem, complete bool) *acpmeta.ContextCompaction {
+	id := item.ID
+	if len(id) > 512 {
+		return nil
 	}
-	used := value(t.contextUsage.UsedTokens)
-	if t.contextUsage.UsedTokens == nil && t.previous != nil && !t.previous.disputed {
-		// The first item of a turn may compact the preceding turn's context.
-		used = t.previous.used
+	if id == "" {
+		if t.compaction != nil {
+			id = t.compaction.ID
+		} else if len(t.compactions) > 0 {
+			return nil
+		}
 	}
-	t.compaction = &acpmeta.ContextCompaction{TokensBefore: used}
+	if t.compactions == nil {
+		t.compactions = make(map[string]*acpmeta.ContextCompaction)
+	}
+	boundary := t.compactions[id]
+	if boundary != nil && (boundary.Status != acpmeta.CompactionRunning || !complete) {
+		return nil
+	}
+	if boundary == nil {
+		if len(t.compactions) >= 128 {
+			return nil
+		}
+		// Old servers can also send an anonymous confirmation immediately
+		// before the same item's terminal frame, without sending item/started.
+		if complete && id != "" && t.compactions[""] != nil {
+			t.compactions[id] = t.compactions[""]
+			delete(t.compactions, "")
+			return nil
+		}
+		boundary = &acpmeta.ContextCompaction{ID: id, Status: acpmeta.CompactionRunning}
+		t.compactions[id] = boundary
+		if !complete {
+			boundary.TokensBefore = value(t.contextUsage.UsedTokens)
+			if t.contextUsage.UsedTokens == nil && t.previous != nil && !t.previous.disputed {
+				boundary.TokensBefore = t.previous.used
+			}
+			t.compaction = boundary
+		}
+	}
+	if complete {
+		if t.compaction == boundary {
+			t.compaction = nil
+		}
+		switch value(item.Status) {
+		case "", "completed":
+			boundary.Status = ""
+			if boundary.TokensAfter == 0 {
+				t.contextUsage.UsedTokens = nil
+			}
+			if t.previous != nil {
+				// Keep billing continuity even when the reset is first observed
+				// on the next turn. Never mutate another candidate's checkpoint.
+				checkpoint := *t.previous
+				checkpoint.used = value(t.contextUsage.UsedTokens)
+				checkpoint.resetPending = true
+				t.previous = &checkpoint
+			}
+		case "cancelled", "interrupted":
+			boundary.Status = acpmeta.CompactionCancelled
+			boundary.TokensAfter = 0
+		default:
+			boundary.Status = acpmeta.CompactionFailed
+			boundary.TokensAfter = 0
+		}
+	}
+	snapshot := *boundary
+	return &snapshot
 }
 
-func (t *turnUsage) finishCompaction() {
-	if t.compactionEnded {
-		return
-	}
-	t.compactionEnded = true
-	if t.compaction != nil && t.compaction.TokensAfter > 0 {
-		return
-	}
-	// The pre-compact reading is obsolete. Retain the immutable billing floor
-	// and leave a later post-compact sample intact on duplicate completion.
-	t.contextUsage.UsedTokens = nil
-	if t.previous != nil {
-		checkpoint := *t.previous
-		checkpoint.used = 0
-		t.previous = &checkpoint
-	}
-}
-
-func (c *Client) compactedLocked(t *turn) {
-	if !t.compactionEnded {
-		old := t.previous
-		t.finishCompaction()
-		if t.session.usageCheckpoint == old {
+func (c *Client) observeCompactionLocked(t *turn, item protocol.ThreadItem, complete bool) {
+	old := t.previous
+	if notice := t.observeCompaction(item, complete); notice != nil {
+		if old != t.previous && t.session.usageCheckpoint == old {
 			t.session.usageCheckpoint = t.previous
 		}
 		c.syncUsageLocked(t, false)
+		c.publishCompactionLocked(t, notice)
 	}
-	if t.compacted {
-		return
-	}
-	t.compacted = true
-	var boundary acpmeta.ContextCompaction
-	if t.compaction != nil {
-		boundary = *t.compaction
-	}
+}
+
+func (c *Client) publishCompactionLocked(t *turn, notice *acpmeta.ContextCompaction) {
 	if t.compact {
-		// A legacy confirmation can carry no sizes. Its presence is still evidence.
-		t.outcome.Compaction = &boundary
+		if notice.Status == "" {
+			t.outcome.Compaction = notice
+		}
 		return
 	}
-	note := boundary.Notification(t.session.id)
+	note := notice.Notification(t.session.id)
 	c.queueLocked(t, note.Update, note.Meta)
 }
 
@@ -316,24 +354,7 @@ func (c *Client) receiveItemLocked(t *turn, item protocol.ThreadItem, complete b
 	}
 	switch item.Type {
 	case "contextCompaction":
-		if !complete {
-			t.beginCompaction()
-			if !t.compact && !t.compacted && !t.compactionStarted && t.compaction != nil {
-				t.compactionStarted = true
-				note := (acpmeta.ContextCompaction{Status: acpmeta.CompactionRunning, TokensBefore: t.compaction.TokensBefore}).Notification(t.session.id)
-				c.queueLocked(t, note.Update, note.Meta)
-			}
-		} else if value(item.Status) == "" || value(item.Status) == "completed" {
-			c.compactedLocked(t)
-		} else if !t.compact && !t.compacted && t.compactionStarted {
-			status := acpmeta.CompactionFailed
-			if value(item.Status) == "cancelled" || value(item.Status) == "interrupted" {
-				status = acpmeta.CompactionCancelled
-			}
-			note := (acpmeta.ContextCompaction{Status: status}).Notification(t.session.id)
-			c.queueLocked(t, note.Update, note.Meta)
-			t.compactionStarted, t.compactionEnded, t.compaction = false, false, nil
-		}
+		c.observeCompactionLocked(t, item, complete)
 	case "userMessage":
 		if id := value(item.ClientID); id != "" {
 			if _, steered := t.steerInputs[id]; steered {
@@ -409,7 +430,7 @@ func (c *Client) captureTerminalLocked(t *turn, native protocol.TurnElement) {
 		t.outcome.OperationError = errors.New("Codex did not confirm manual compaction")
 	}
 	t.nativeStatus = string(native.Status)
-	if t.consumed == nil && t.contextUsage.UsedTokens == nil && (t.previous == nil || !t.previous.disputed) {
+	if t.consumed == nil && t.contextUsage.UsedTokens == nil && (t.previous == nil || !t.previous.disputed && !t.previous.resetPending) {
 		t.session.usageCheckpoint = nil
 	}
 	c.orderOutcomeLocked(t)
@@ -564,6 +585,8 @@ func (c *tokenCounters) cacheWriteCount() *int64 {
 }
 
 type tokenCheckpoint struct {
+	// resetPending allows a single proven counter restart after confirmed compaction.
+	resetPending bool
 	// used is the reported occupancy at this checkpoint, never a billing delta.
 	used int64
 	// total is the highest accepted cumulative sample for this boundary.
@@ -579,10 +602,8 @@ type turnUsage struct {
 	fresh bool
 	// compaction collects context sizes only between the start and completion.
 	compaction *acpmeta.ContextCompaction
-	// compactionEnded freezes sizes even if delivery waits for turn correlation.
-	compactionEnded bool
-	// compactionReset allows at most one verified counter reset per boundary.
-	compactionReset bool
+	// compactions keeps a bounded per-item ledger to deduplicate completion replays.
+	compactions map[string]*acpmeta.ContextCompaction
 	// model is the observed model, possibly superseded by reroute evidence.
 	model string
 	// rerouted means one model cannot describe all observed consumption.
@@ -604,6 +625,9 @@ type turnUsage struct {
 }
 
 func (t *turnUsage) reroute(model string) {
+	if t.model != model {
+		t.contextUsage = agentclient.ContextUsage{}
+	}
 	t.rerouted = t.rerouted || t.usage != nil && t.model != model
 	t.model = model
 	if t.rerouted && t.usage != nil {
@@ -662,7 +686,7 @@ func (t *turnUsage) usageCoverage() string {
 func (t *turnUsage) capture(snapshot tokenSnapshot) {
 	// A summarization request can consume tokens; only a restatement with
 	// the same cumulative count proves the resulting context occupancy.
-	if boundary := t.compaction; boundary != nil && !t.compactionEnded && snapshot.Last != nil && value(snapshot.Last.Context) > 0 {
+	if boundary := t.compaction; boundary != nil && snapshot.Last != nil && value(snapshot.Last.Context) > 0 {
 		boundary.TokensAfter = 0
 		if t.previous != nil && !t.previous.disputed && snapshot.Total != nil && snapshot.Total.Context != nil && value(t.previous.total.Context) == *snapshot.Total.Context {
 			boundary.TokensAfter = value(snapshot.Last.Context)
@@ -670,10 +694,12 @@ func (t *turnUsage) capture(snapshot tokenSnapshot) {
 	}
 	last, total := snapshot.Last, snapshot.Total
 	if last != nil && value(last.Context) > 0 {
-		t.contextUsage = agentclient.ContextUsage{UsedTokens: last.Context}
-		if value(snapshot.Window) > 0 {
-			t.contextUsage.WindowTokens = snapshot.Window
-		}
+		t.contextUsage.UsedTokens = last.Context
+	}
+	// The model window can arrive independently of the occupancy. A
+	// reroute clears both, so a partial update cannot inherit a foreign limit.
+	if value(snapshot.Window) > 0 {
+		t.contextUsage.WindowTokens = snapshot.Window
 	}
 	if last != nil && last.Context != nil && *last.Context <= 0 && (total == nil || value(total.Context) <= 0) {
 		return
@@ -690,15 +716,16 @@ func (t *turnUsage) capture(snapshot tokenSnapshot) {
 		// Codex restates occupancy after compaction with unchanged cumulative spend.
 		// Do not manufacture a zero-cost request or invalidate a complete baseline.
 		if value(total.Context) == value(before.Context) && !t.previous.disputed {
+			pending := t.previous.resetPending
 			t.checkpoint(before, false)
+			t.previous.resetPending = pending
 			return
 		}
-		if t.compactionEnded && !t.compactionReset && value(total.Context) < value(before.Context) && last != nil && value(last.Context) > 0 && matchesLastRequest(*total, last) {
+		if t.previous.resetPending && value(total.Context) < value(before.Context) && validRequestTotals(last) && value(last.Context) > 0 && matchesLastRequest(*total, last) {
 			// A confirmed compact may reset the cumulative epoch. Only a full
 			// matching request can establish the new baseline.
 			delta = *last
 			t.usageHigh = nil
-			t.compactionReset = true
 			break
 		}
 		if countersRegressed(total, before) {
@@ -961,6 +988,7 @@ func (c *Client) retainEarlyLocked(t *turn, method string, raw json.RawMessage, 
 		}
 		return
 	}
+	var notice *acpmeta.ContextCompaction
 	candidate := t.earlyTurns[id]
 	// Fold sizes in wire order alongside usage. Only the correlated item's
 	// normal replay publishes a notice, in order with the surrounding text.
@@ -1003,11 +1031,10 @@ func (c *Client) retainEarlyLocked(t *turn, method string, raw json.RawMessage, 
 			return
 		}
 		switch method {
-		case protocol.MethodItemStarted:
-			candidate.usage.beginCompaction()
-		case protocol.MethodItemCompleted, protocol.MethodThreadCompacted:
-			if method == protocol.MethodThreadCompacted || value(event.Item.Status) == "" || value(event.Item.Status) == "completed" {
-				candidate.usage.finishCompaction()
+		case protocol.MethodItemStarted, protocol.MethodItemCompleted, protocol.MethodThreadCompacted:
+			notice = candidate.usage.observeCompaction(event.Item, method != protocol.MethodItemStarted)
+			if notice == nil {
+				return
 			}
 		case protocol.MethodThreadTokenUsageUpdated:
 			var update tokenUsageEvent
@@ -1047,7 +1074,10 @@ func (c *Client) retainEarlyLocked(t *turn, method string, raw json.RawMessage, 
 		return
 	}
 	t.earlyBytes += len(raw)
-	t.early = append(t.early, earlyFrame{method: method, turnID: id, params: raw})
+	if notice != nil {
+		raw = nil
+	}
+	t.early = append(t.early, earlyFrame{method: method, turnID: id, params: raw, compaction: notice})
 }
 
 func agentMessage(id, text, phase string, complete bool, replacement *string) acp.SessionUpdate {

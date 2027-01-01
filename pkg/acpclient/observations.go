@@ -10,6 +10,7 @@ import (
 	acp "github.com/JieWaZi/acp-go-sdk"
 	"github.com/JieWaZi/acp-go/pkg/acpmeta"
 	agentclient "github.com/JieWaZi/acp-go/pkg/agentclient"
+	"github.com/JieWaZi/acp-go/pkg/skillcatalog"
 )
 
 const (
@@ -154,7 +155,7 @@ func (c *Client) receive(frame acp.ReceiveNotification) {
 		if old == acpmeta.CompactionRunning {
 			t.compacting--
 		}
-		boundary := acpmeta.ContextCompaction{Status: status}
+		boundary := acpmeta.ContextCompaction{ID: id, Status: status}
 		switch status {
 		case acpmeta.CompactionRunning:
 			t.compacting++
@@ -228,6 +229,15 @@ func (c *Client) receive(frame acp.ReceiveNotification) {
 }
 
 func (c *Client) applySessionUpdateLocked(s *session, update *receivedUpdate) bool {
+	if commands := update.note.Update.AvailableCommandsUpdate; commands != nil && c.opts.Protocol.SkillDescription != nil {
+		var catalog skillcatalog.Catalog
+		for _, command := range commands.AvailableCommands {
+			if description, ok := c.opts.Protocol.SkillDescription(command); ok {
+				catalog.Add("/", strings.TrimPrefix(command.Name, "/"), description)
+			}
+		}
+		s.skills = catalog.Skills()
+	}
 	if update.note.Update.ConfigOptionUpdate != nil {
 		if !present(update.config) || c.applyConfigurationLocked(s, update.config, nil, update.sequence) != nil {
 			return false

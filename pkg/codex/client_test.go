@@ -146,6 +146,16 @@ func TestAppServerFixture(t *testing.T) {
 			archived = call.Method == "thread/archive"
 			ack(map[string]any{})
 		case "skills/extraRoots/set", "skills/list":
+			if mode == "menu" && call.Method == "skills/list" {
+				cwd := call.Params["cwds"].([]any)[0]
+				ack(map[string]any{"data": []any{map[string]any{"cwd": cwd, "skills": []any{
+					map[string]any{"name": "use", "path": "/skills/use/SKILL.md", "description": "long", "interface": map[string]any{"shortDescription": "short"}, "enabled": true},
+					map[string]any{"name": "disabled", "path": "/skills/disabled/SKILL.md", "enabled": false},
+					map[string]any{"name": "no-file", "enabled": true},
+					map[string]any{"name": "legacy", "path": "/skills/legacy/SKILL.md"},
+				}}}})
+				continue
+			}
 			ack(map[string]any{})
 		case "thread/start", "thread/resume":
 			if mode == "skills_during_gate" && filepath.Base(call.Params["cwd"].(string)) == "secondary-workspace" {
@@ -179,7 +189,10 @@ func TestAppServerFixture(t *testing.T) {
 		case "turn/start":
 			turnNumber++
 			nativeTurn = fmt.Sprintf("turn-%d", turnNumber)
-			if mode == "early_compaction" {
+			if mode == "early_compaction" || mode == "multi_compaction" || mode == "late_multi_compaction" {
+				if mode == "late_multi_compaction" {
+					ack(turn("inProgress"))
+				}
 				report := func(last, total int) {
 					emit("thread/tokenUsage/updated", map[string]any{"threadId": "thread-1", "turnId": nativeTurn,
 						"tokenUsage": map[string]any{"last": map[string]int{"totalTokens": last}, "total": map[string]int{"totalTokens": total}}})
@@ -193,8 +206,18 @@ func TestAppServerFixture(t *testing.T) {
 					report(120, 1940)
 					emit("item/completed", item)
 					report(150, 2090)
+					if mode != "early_compaction" {
+						emit("thread/compacted", map[string]any{"threadId": "thread-1", "turnId": nativeTurn})
+						second := map[string]any{"threadId": "thread-1", "turnId": nativeTurn, "item": map[string]string{"id": "cmp2", "type": "contextCompaction"}}
+						emit("item/started", second)
+						report(60, 2090)
+						emit("item/completed", second)
+						emit("item/completed", item)
+					}
 				}
-				ack(turn("inProgress"))
+				if mode != "late_multi_compaction" {
+					ack(turn("inProgress"))
+				}
 				emit("turn/completed", turn("completed"))
 				continue
 			}
@@ -1842,5 +1865,16 @@ func TestCodexRejectsMissingOrNullCatalogDataWithoutPublishingPartialPages(t *te
 	}
 	if catalog, err := c.ReadModels(ctx); err != nil || catalog.Options.Ungrouped == nil || len(*catalog.Options.Ungrouped) != 0 {
 		t.Fatalf("explicit empty catalog was not accepted: %+v, %v", catalog, err)
+	}
+}
+
+func TestNativeSkillMenu(t *testing.T) {
+	c, ctx, id, _ := newFixture(t, "menu", agentclient.HostCallbacks{})
+	got, ok := c.SessionSkills(ctx, id)
+	if !ok || len(got) != 2 || got[0].Invocation != "$legacy" || got[1].Invocation != "$use" || got[1].Description != "short" {
+		t.Fatalf("%v %v", got, ok)
+	}
+	if _, ok := c.SessionSkills(ctx, "foreign"); ok {
+		t.Fatal("cross-session catalog")
 	}
 }

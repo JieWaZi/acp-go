@@ -160,3 +160,23 @@ func TestCodexCompactionSizesBeforeAdmission(t *testing.T) {
 		t.Fatalf("early compaction: %+v", boundaries)
 	}
 }
+
+func TestDistinctCompactionSizesInOneTurn(t *testing.T) {
+	for _, mode := range []string{"multi_compaction", "late_multi_compaction"} {
+		var boundaries []acpmeta.ContextCompaction
+		c, ctx, session, _ := newFixture(t, mode, agentclient.HostCallbacks{Observe: func(_ context.Context, _ agentclient.Scope, n acp.SessionNotification) error {
+			if b, ok := acpmeta.ReadContextCompaction(n); ok {
+				boundaries = append(boundaries, b)
+			}
+			return nil
+		}})
+		for i := 0; i < 2; i++ {
+			if r := reserve(t, c, ctx, session, agentclient.PromptOptions{})(); r.Outcome == nil || r.Outcome.DeliveryError != nil {
+				t.Fatalf("%s: %+v", mode, r)
+			}
+		}
+		if len(boundaries) != 4 || boundaries[0].ID != "cmp" || boundaries[1].ID != "cmp" || boundaries[2].ID != "cmp2" || boundaries[3].ID != "cmp2" || boundaries[1].TokensBefore != 900 || boundaries[1].TokensAfter != 120 || boundaries[3].TokensBefore != 150 || boundaries[3].TokensAfter != 60 || boundaries[2].Status != acpmeta.CompactionRunning {
+			t.Errorf("%s: %+v", mode, boundaries)
+		}
+	}
+}

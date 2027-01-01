@@ -14,9 +14,15 @@ import (
 
 const observedVersion = "2026.10.22-27dcf5f"
 
+var skillScopeTag = regexp.MustCompile(`\s*\((?:project |user |builtin )?skill\)$`)
+
 func cursorProtocol(c *Client) acpclient.Protocol {
 	protocol := acpclient.Protocol{
-		ModelScope:    acpclient.ModelPerProcess,
+		ModelScope: acpclient.ModelPerProcess,
+		SkillDescription: func(command acp.AvailableCommand) (string, bool) {
+			description := skillScopeTag.ReplaceAllString(command.Description, "")
+			return description, description != command.Description
+		},
 		NormalizeTool: normalizeCursorTool,
 		// Cursor 2026.10.22 ACP completion responses omit usage; attribution of other counters is unverified.
 		PromptUsage:     acpclient.UsageUnattributed,

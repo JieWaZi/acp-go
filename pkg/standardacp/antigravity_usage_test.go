@@ -153,3 +153,14 @@ func TestAntigravityUsageProcess(t *testing.T) {
 	}
 	os.Exit(1)
 }
+
+func TestAntigravityUsageNeverAcceptsPromptFrames(t *testing.T) {
+	data := []byte(`notice
+{"conversation_id":"private","num_turns":1}
+{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[]}}}`)
+	_, err := parseAntigravityUsage(data, time.Now())
+	var native *acp.RequestError
+	if !errors.As(err, &native) || native.Code != -32601 || strings.Contains(err.Error(), "private") {
+		t.Fatalf("expected unsupported command: %v", err)
+	}
+}

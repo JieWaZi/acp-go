@@ -64,30 +64,50 @@ type input struct {
 }
 
 type invocation struct {
+	// summary carries the existing native context read only to its originating receipt.
+	summary <-chan agentclient.ContextUsage
 	// outcome is accumulated by the ordered reader and frozen before delivery.
-	outcome       agentclient.NativeOutcome
-	scope         agentclient.Scope
-	inputs        []*input
-	seenInputs    map[string]struct{}
-	ctx           context.Context
-	cancel        context.CancelFunc
-	terminal      bool
-	sealedAt      time.Time
-	finalized     bool
-	opening       nativeOpening
-	compact       bool
+	outcome agentclient.NativeOutcome
+	// scope routes callbacks to this native invocation.
+	scope agentclient.Scope
+	// inputs retains the host inputs confirmed for this invocation.
+	inputs []*input
+	// seenInputs deduplicates input identities reported by the CLI.
+	seenInputs map[string]struct{}
+	// ctx bounds work owned by this invocation.
+	ctx context.Context
+	// cancel releases invocation resources.
+	cancel context.CancelFunc
+	// terminal marks the end of native input consumption.
+	terminal bool
+	// sealedAt starts the bounded delivery grace period.
+	sealedAt time.Time
+	// finalized records publication of the immutable outcome.
+	finalized bool
+	// opening identifies the candidate input and its native confirmation.
+	opening nativeOpening
+	// compact marks a private host compaction request.
+	compact bool
+	// manualCompact links an explicit native boundary to the initiating input.
 	manualCompact *input
 	// compacting tracks progress for the current root invocation only.
 	compacting bool
 	// boundaries deduplicates root compaction frames within this invocation.
-	boundaries      map[string]bool
+	boundaries map[string]bool
+	// cancelRequested guards the native cancellation transition.
 	cancelRequested bool
-	closed          chan struct{}
-	deliveryErr     error
-	model           string
-	output          assistantOutput
-	partialUsage    map[string]requestUsage
-	rejectedLimit   *protocol.RateLimitInfo
+	// closed signals that the native result is sealed.
+	closed chan struct{}
+	// deliveryErr retains any failure delivering observations to the host.
+	deliveryErr error
+	// model tracks the main assistant's most recent model.
+	model string
+	// output reconciles streamed blocks and the final answer.
+	output assistantOutput
+	// partialUsage holds per-request evidence before terminal accounting.
+	partialUsage map[string]requestUsage
+	// rejectedLimit retains a quota rejection for failure classification.
+	rejectedLimit *protocol.RateLimitInfo
 }
 
 // ReservePrompt freezes input and its exact generation without starting native I/O.
