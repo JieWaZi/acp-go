@@ -20,10 +20,11 @@ import (
 type Provider string
 
 const (
-	Kimi     Provider = "kimi"
-	Gemini   Provider = "gemini"
-	Grok     Provider = "grok"
-	OpenCode Provider = "opencode"
+	Antigravity Provider = "antigravity"
+	Kimi        Provider = "kimi"
+	Gemini      Provider = "gemini"
+	Grok        Provider = "grok"
+	OpenCode    Provider = "opencode"
 )
 
 // Options freezes the executable, credential environment, and native launch policy.
@@ -40,6 +41,8 @@ type Options struct {
 	Environment []string
 	// WorkingDirectory is the absolute native workspace after resolution.
 	WorkingDirectory string
+	// AdditionalDirectories grants the same absolute directories to all Antigravity workers.
+	AdditionalDirectories []string
 	// PermissionMode selects a supported native approval policy.
 	PermissionMode string
 	// Logger receives safe SDK diagnostics.
@@ -67,6 +70,9 @@ func NewClient(ctx context.Context, options Options, host agentclient.HostCallba
 	if len(directories) > 0 && options.Provider != Grok {
 		return nil, errors.New("native ACP provider cannot load plugin directories")
 	}
+	if len(options.AdditionalDirectories) > 0 && options.Provider != Antigravity {
+		return nil, errors.New("native ACP provider does not accept launch directories")
+	}
 	environment := slices.Clone(options.Environment)
 	policy := options.PermissionMode
 	switch policy {
@@ -86,6 +92,29 @@ func NewClient(ctx context.Context, options Options, host agentclient.HostCallba
 	}
 	args := []string{"acp"}
 	switch options.Provider {
+	case Antigravity:
+		// The ACP front process multiplexes sessions. Keep each workspace in its own worker.
+		args = append(args, "--process-per-session")
+		environment = append(environment, "AGY_CLI_DISABLE_AUTO_UPDATE=true")
+		protocol.Authentication.RetireOnLogout = true
+		protocol.BlockUntypedExtensions = true
+		protocol.RequireLoadEvidence = true
+		protocol.SessionMissing = func(err *acp.RequestError, id acp.SessionId) bool {
+			return exactResourceSessionMissing(err, id) || err.Code == -32002 && err.Message == "Session not found: "+string(id)
+		}
+		protocol.ModeOption = "mode"
+		if policy == "full-access" {
+			args = append(args, "--dangerously-skip-permissions")
+			protocol.OpeningMode = "default"
+		} else {
+			protocol.OpeningMode = acp.SessionModeId(policy)
+		}
+		for _, dir := range options.AdditionalDirectories {
+			if !filepath.IsAbs(dir) || strings.ContainsRune(dir, 0) {
+				return nil, errors.New("Antigravity launch directories must be absolute")
+			}
+			args = append(args, "--add-dir", dir)
+		}
 	case Kimi:
 		protocol.OpeningMode = acp.SessionModeId(policy)
 		if policy == "full-access" {
@@ -183,6 +212,9 @@ func NewClient(ctx context.Context, options Options, host agentclient.HostCallba
 	executable := options.Executable
 	if executable == "" {
 		executable = string(options.Provider)
+		if options.Provider == Antigravity {
+			executable = "agy"
+		}
 	}
 	return acpclient.NewClient(ctx, acpclient.Options{
 		Process: agentclient.ProcessSpec{
@@ -201,6 +233,8 @@ func validateIdentity(provider Provider, response acp.InitializeResponse) error 
 	}
 	var valid bool
 	switch provider {
+	case Antigravity:
+		valid = name == "Antigravity ACP Server"
 	case Kimi:
 		valid = name == "Kimi Code CLI"
 	case Gemini:

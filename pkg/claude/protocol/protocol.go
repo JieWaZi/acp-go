@@ -692,6 +692,13 @@ type InitializeControlRequest struct {
 
 // InitializeControlResponse contains startup capabilities and configuration choices.
 type InitializeControlResponse struct {
+	// Account holds the initialized provider and subscription, without credentials.
+	Account struct {
+		// APIProvider identifies first-party or external authentication.
+		APIProvider string `json:"apiProvider"`
+		// SubscriptionType is the selected subscription tier if available.
+		SubscriptionType *string `json:"subscriptionType"`
+	} `json:"account"`
 	// HooksApplied confirms that the CLI registered the declared callbacks.
 	HooksApplied *bool `json:"hooks_applied,omitempty"`
 	// PluginsApplied confirms the declared plugin set when the CLI can verify it.
@@ -969,6 +976,8 @@ type GetUsageControlRequest struct {
 
 // AccountUsageResponse selects the plan facts and excludes current-session consumption.
 type AccountUsageResponse struct {
+	// SubscriptionType is null for API-key and third-party provider sessions.
+	SubscriptionType *string `json:"subscription_type"`
 	// Available is absent on older or incompatible responses.
 	Available *bool `json:"rate_limits_available"`
 	// RateLimits preserves names and presence until the adapter classifies each row.

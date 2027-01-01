@@ -432,6 +432,7 @@ type GetAccountParams struct {
 }
 
 type GetAccountRateLimitsResponse struct {
+	OrdinaryUsageAllowed  *bool                       `json:"ordinaryUsageAllowed,omitempty"`
 	RateLimitResetCredits *RateLimitResetCreditsClass `json:"rateLimitResetCredits,omitempty"`
 	// Backward-compatible single-bucket view; mirrors the historical payload.
 	RateLimits RateLimits `json:"rateLimits"`
@@ -485,10 +486,11 @@ type CreditsClass struct {
 }
 
 type IndividualLimitClass struct {
-	Limit            string `json:"limit"`
-	RemainingPercent *int64 `json:"remainingPercent,omitempty"`
-	ResetsAt         *int64 `json:"resetsAt,omitempty"`
-	Used             string `json:"used"`
+	Unit             *string `json:"unit,omitempty"`
+	Limit            string  `json:"limit"`
+	RemainingPercent *int64  `json:"remainingPercent,omitempty"`
+	ResetsAt         *int64  `json:"resetsAt,omitempty"`
+	Used             string  `json:"used"`
 }
 
 type PrimaryClass struct {
@@ -558,6 +560,9 @@ type ItemCompletedNotification struct {
 
 // Display item emitted by the interruptible `clock.sleep` tool.
 type ThreadItem struct {
+	Output   json.RawMessage  `json:"output,omitempty"`
+	Name     *string          `json:"name,omitempty"`
+	FileID   *string          `json:"fileId,omitempty"`
 	ClientID *string          `json:"clientId,omitempty"`
 	Content  []ContentElement `json:"content,omitempty"`
 	// Unique identifier for this collab tool call.

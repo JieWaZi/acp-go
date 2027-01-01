@@ -1140,7 +1140,7 @@ func TestDashboardReadsOnlyBoundDefaultCredential(t *testing.T) {
 		case "GetCurrentPeriodUsage":
 			_, _ = io.WriteString(w, `{"billingCycleStart":"1000","billingCycleEnd":"3000","planUsage":{"autoPercentUsed":11,"apiPercentUsed":22,"totalPercentUsed":0}}`)
 		case "GetPlanInfo":
-			_, _ = io.WriteString(w, `{"isMerged":true}`)
+			_, _ = io.WriteString(w, `{"isMerged":true,"planInfo":{"planName":" Pro "}}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -1161,7 +1161,7 @@ func TestDashboardReadsOnlyBoundDefaultCredential(t *testing.T) {
 		t.Fatalf("merged quota = %#v, %v", got, err)
 	}
 	window := got.Buckets[0].Windows[0]
-	if window.UsedPercent == nil || *window.UsedPercent != 0 || window.ResetAtUnixSeconds == nil || *window.ResetAtUnixSeconds != 3 ||
+	if got.PlanName == nil || *got.PlanName != "Pro" || window.Category != "total" || window.UsedPercent == nil || *window.UsedPercent != 0 || window.ResetAtUnixSeconds == nil || *window.ResetAtUnixSeconds != 3 ||
 		window.DurationSeconds == nil || *window.DurationSeconds != 2 || calls.Load() != 3 {
 		t.Fatalf("quota window = %#v, calls %d", window, calls.Load())
 	}
@@ -1688,5 +1688,35 @@ func TestNativeTerminalWithoutUsageKeepsBothTurnsUnknown(t *testing.T) {
 			t.Fatalf("two turns reused invocation %q", id)
 		}
 		previous = id
+	}
+}
+
+func TestDashboardSplitUsagePreservesReportedTotal(t *testing.T) {
+	selection := cursor.CredentialSelection{Source: cursor.DefaultLogin, ID: "bound"}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch filepath.Base(r.URL.Path) {
+		case "GetMe":
+			_, _ = io.WriteString(w, `{"userId":1}`)
+		case "GetCurrentPeriodUsage":
+			_, _ = io.WriteString(w, `{"planUsage":{"autoPercentUsed":0,"apiPercentUsed":36.8,"totalPercentUsed":12}}`)
+		case "GetPlanInfo":
+			_, _ = io.WriteString(w, `{"isMerged":false,"planInfo":{"planName":"Pro+"},"nextUpgrade":{"planName":"Ultra"}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	dashboard := cursor.Dashboard{Endpoint: server.URL, ExpectedUserID: "1", Credential: func(context.Context, cursor.CredentialSelection) (cursor.DashboardCredential, error) {
+		return cursor.DashboardCredential{Selection: selection, AccessToken: "selected"}, nil
+	}}
+	client, ctx, _ := candidate(t, "", agentclient.HostCallbacks{}, func(o *cursor.Options) { o.Credential, o.Dashboard = selection, &dashboard })
+	usage, err := client.ReadAccountUsage(ctx)
+	if err != nil || usage.PlanName == nil || *usage.PlanName != "Pro+" || len(usage.Buckets) != 1 || len(usage.Buckets[0].Windows) != 3 {
+		t.Fatalf("usage = %+v, %v", usage, err)
+	}
+	for i, window := range usage.Buckets[0].Windows {
+		if window.Kind != []string{"primary", "secondary", "total"}[i] || window.Category != []string{"auto", "api", "total"}[i] || window.UsedPercent == nil || *window.UsedPercent != []float64{0, 36.8, 12}[i] {
+			t.Fatalf("window %d = %+v", i, window)
+		}
 	}
 }

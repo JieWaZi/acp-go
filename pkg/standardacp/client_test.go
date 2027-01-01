@@ -732,6 +732,101 @@ func reserve(t *testing.T, ctx context.Context, client agentclient.Client, sessi
 	return run
 }
 
+func TestAntigravityLaunchDirectories(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	directory := filepath.Join(t.TempDir(), "shared directory")
+	if err := os.Mkdir(directory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	opts := standardacp.Options{
+		Provider: standardacp.Antigravity, Executable: executable, PrefixArgs: []string{"-test.run=^TestStandardACPProcess$", "--"},
+		WorkingDirectory: t.TempDir(), AdditionalDirectories: []string{"relative"},
+		PermissionMode: "full-access", Environment: append(os.Environ(), "STANDARD_ACP_FIXTURE=antigravity", "AGY_FIXTURE_DIRECTORY="+directory),
+	}
+	if _, err := standardacp.NewClient(t.Context(), opts, agentclient.HostCallbacks{}); err == nil {
+		t.Fatal("accepted relative directory")
+	}
+	opts.AdditionalDirectories[0] = directory
+	client, err := standardacp.NewClient(t.Context(), opts, agentclient.HostCallbacks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close(t.Context())
+	opts.AdditionalDirectories[0] = "mutated"
+	if _, err := client.Initialize(t.Context(), acp.InitializeRequest{ProtocolVersion: 1}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAntigravityNativeSession(t *testing.T) {
+	cwd := t.TempDir()
+	updates := make(chan string, 2)
+	client, ctx := newFixtureClient(t, standardacp.Antigravity, cwd, agentclient.HostCallbacks{
+		Observe: func(_ context.Context, scope agentclient.Scope, n acp.SessionNotification) error {
+			if scope.HostInvocationID == "tools" {
+				if u := n.Update.ToolCall; u != nil {
+					updates <- "start:" + string(u.ToolCallId)
+				}
+				if u := n.Update.ToolCallUpdate; u != nil {
+					updates <- "finish:" + string(u.ToolCallId)
+				}
+			}
+			return nil
+		},
+	}, "auto")
+	if _, err := client.Initialize(ctx, acp.InitializeRequest{ProtocolVersion: 1}); err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := client.ReadModels(ctx)
+	if err != nil || catalog.Options.Ungrouped == nil || len(*catalog.Options.Ungrouped) != 2 {
+		t.Fatalf("catalog: %+v %v", catalog, err)
+	}
+	s, err := client.NewSession(ctx, acp.NewSessionRequest{Cwd: cwd})
+	if err != nil || s.Modes == nil || s.Modes.CurrentModeId != "auto" || len(s.ConfigOptions) != 3 {
+		t.Fatalf("new: %+v %v", s, err)
+	}
+	for _, selection := range [][2]string{{"model", "fixture/alternate"}, {"thought_level", "high"}} {
+		_, err := client.SetSessionConfigOption(ctx, acp.SetSessionConfigOptionRequest{ValueId: &acp.SetSessionConfigOptionValueId{SessionId: s.SessionId, ConfigId: acp.SessionConfigId(selection[0]), Value: acp.SessionConfigValueId(selection[1])}})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	result := reserve(t, ctx, client, s.SessionId, "tools")()
+	if result.Outcome == nil || result.Outcome.OperationError != nil || result.Outcome.NativeFailure != nil {
+		t.Fatalf("tool result: %+v", result)
+	}
+	for _, want := range []string{"start:read", "finish:read"} {
+		select {
+		case got := <-updates:
+			if got != want {
+				t.Fatalf("tool order: got %q, want %q", got, want)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	resumed, err := client.ResumeSession(ctx, acp.ResumeSessionRequest{Cwd: cwd, SessionId: s.SessionId})
+	if err != nil || resumed.Modes == nil || resumed.Modes.CurrentModeId != "auto" {
+		t.Fatalf("resume: %+v %v", resumed, err)
+	}
+	loaded, err := client.LoadSession(ctx, acp.LoadSessionRequest{Cwd: cwd, SessionId: s.SessionId})
+	if err != nil || loaded.Modes == nil || loaded.Modes.CurrentModeId != "auto" {
+		t.Fatalf("load: %+v %v", loaded, err)
+	}
+	_, err = client.LoadSession(ctx, acp.LoadSessionRequest{Cwd: cwd, SessionId: "gone"})
+	var native *acp.RequestError
+	if !errors.As(err, &native) {
+		t.Fatalf("missing: %v", err)
+	}
+	data, _ := native.Data.(map[string]any)
+	if data["classification"] != "session_missing" {
+		t.Fatalf("missing: %v", err)
+	}
+}
+
 func TestStandardACPProcess(t *testing.T) {
 	provider := os.Getenv("STANDARD_ACP_FIXTURE")
 	if provider == "" {
@@ -764,11 +859,14 @@ func TestStandardACPProcess(t *testing.T) {
 		version = "1.52.0"
 	}
 	args := os.Args[slices.Index(os.Args, "--")+1:]
-	wantArgs := map[string][]string{"kimi": {"acp"}, "gemini": {"--acp"}, "grok": {"--no-auto-update", "agent", "stdio"}, "opencode": {"acp"}}
+	wantArgs := map[string][]string{"antigravity": {"acp", "--process-per-session"}, "kimi": {"acp"}, "gemini": {"--acp"}, "grok": {"--no-auto-update", "agent", "stdio"}, "opencode": {"acp"}}
+	if dir := os.Getenv("AGY_FIXTURE_DIRECTORY"); dir != "" {
+		wantArgs["antigravity"] = append(wantArgs["antigravity"], "--dangerously-skip-permissions", "--add-dir", dir)
+	}
 	if !slices.Equal(args, wantArgs[provider]) {
 		os.Exit(41)
 	}
-	name := map[string]string{"kimi": "Kimi Code CLI", "gemini": "gemini-cli", "opencode": "OpenCode"}[provider]
+	name := map[string]string{"antigravity": "Antigravity ACP Server", "kimi": "Kimi Code CLI", "gemini": "gemini-cli", "opencode": "OpenCode"}[provider]
 	type jsonObject = map[string]any
 	out := json.NewEncoder(os.Stdout)
 	s := bufio.NewScanner(os.Stdin)
@@ -777,12 +875,19 @@ func TestStandardACPProcess(t *testing.T) {
 	nextSession := 0
 	restoreCalls := 0
 	mode := "default"
+	thoughtLevel := "low"
 	var wire string
 	authenticated := provider != "grok"
 	options := func() []any {
 		result := []any{jsonObject{"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": model, "options": []any{
 			jsonObject{"value": "fixture/default", "name": "Default"}, jsonObject{"value": "fixture/alternate", "name": "Alternate"},
 		}}}
+		if provider == "antigravity" {
+			result = append(result,
+				jsonObject{"id": "thought_level", "name": "Effort", "category": "thought_level", "type": "select", "currentValue": thoughtLevel, "options": []any{jsonObject{"value": "low", "name": "Low"}, jsonObject{"value": "high", "name": "High"}}},
+				jsonObject{"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": mode, "options": []any{jsonObject{"value": "default", "name": "Default"}, jsonObject{"value": "auto", "name": "Auto"}}},
+			)
+		}
 		if kimiModernMode {
 			result = append(result, jsonObject{"id": "permission", "name": "Permission", "category": "mode", "type": "select", "currentValue": mode, "options": []any{
 				jsonObject{"value": "default", "name": "Default"}, jsonObject{"value": "auto", "name": "Auto"},
@@ -874,6 +979,9 @@ func TestStandardACPProcess(t *testing.T) {
 			case "gone":
 				response["error"] = jsonObject{"code": -32602, "message": "Invalid params: session not found: gone",
 					"data": jsonObject{"sessionId": "gone"}}
+				if provider == "antigravity" {
+					response["error"] = jsonObject{"code": -32002, "message": "Session not found: gone"}
+				}
 				_ = out.Encode(response)
 				continue
 			case "missing-resource", "wrong-session":
@@ -925,10 +1033,10 @@ func TestStandardACPProcess(t *testing.T) {
 			} else if os.Getenv("STANDARD_ACP_GEMINI_UNVERIFIED_LOAD") == "" {
 				result["sessionId"] = request.Params["sessionId"]
 			}
-			if kimiModeMenu != "" {
+			if kimiModeMenu != "" || provider == "antigravity" {
 				mode = "default"
 			}
-			if (journal && request.Method == "session/new") || kimiModeMenu == "legacy" {
+			if (journal && request.Method == "session/new") || kimiModeMenu == "legacy" || provider == "antigravity" {
 				result["modes"] = jsonObject{"currentModeId": mode, "availableModes": []any{
 					jsonObject{"id": "default", "name": "Default"}, jsonObject{"id": "auto", "name": "Auto"},
 				}}
@@ -957,7 +1065,14 @@ func TestStandardACPProcess(t *testing.T) {
 				response["error"] = jsonObject{"code": -32603, "message": "Internal error", "data": jsonObject{"details": detail}}
 			}
 		case "session/set_config_option":
-			if request.Params["configId"] == "permission" {
+			if provider == "antigravity" && request.Params["configId"] == "mode" {
+				mode, _ = request.Params["value"].(string)
+				_ = out.Encode(jsonObject{"jsonrpc": "2.0", "method": "session/update", "params": jsonObject{
+					"sessionId": request.Params["sessionId"], "update": jsonObject{"sessionUpdate": "current_mode_update", "currentModeId": mode},
+				}})
+			} else if provider == "antigravity" && request.Params["configId"] == "thought_level" {
+				thoughtLevel, _ = request.Params["value"].(string)
+			} else if request.Params["configId"] == "permission" {
 				if request.Params["sessionId"] != "chat-session" || request.Params["value"] != "auto" {
 					os.Exit(57)
 				}
@@ -1010,6 +1125,17 @@ func TestStandardACPProcess(t *testing.T) {
 				}
 				if model != expected {
 					os.Exit(45)
+				}
+			}
+			if provider == "antigravity" {
+				if mode != "auto" || thoughtLevel != "high" || os.Getenv("AGY_CLI_DISABLE_AUTO_UPDATE") != "true" {
+					os.Exit(78)
+				}
+				for _, update := range []jsonObject{
+					{"sessionUpdate": "tool_call", "toolCallId": "read", "kind": "read", "title": "Read", "status": "in_progress"},
+					{"sessionUpdate": "tool_call_update", "toolCallId": "read", "status": "completed"},
+				} {
+					_ = out.Encode(jsonObject{"jsonrpc": "2.0", "method": "session/update", "params": jsonObject{"sessionId": request.Params["sessionId"], "update": update}})
 				}
 			}
 			line := s.Text()

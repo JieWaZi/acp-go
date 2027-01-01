@@ -1,0 +1,155 @@
+package standardacp
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	acp "github.com/JieWaZi/acp-go-sdk"
+)
+
+func TestAntigravityUsageWindows(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	data := []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+ {"name":"Native","buckets":[
+  {"id":"gemini-a","window":"5h","remaining_fraction":0.9},
+  {"id":"gemini-b","window":"5h","remaining_fraction":0.125,"reset_time":"2026-01-01T04:00:00Z"},
+  {"id":"gemini-c","window":"weekly","remaining_fraction":1,"reset_time":"2026-01-08T00:00:20Z"},
+  {"id":"gemini-d","window":"weekly","remaining_fraction":0,"disabled":true},
+  {"id":"gemini-e","window":"daily","remaining_fraction":0},
+  {"id":"missing","window":"5h"}
+ ]},
+ {"buckets":[
+  {"id":"3p-hour","window":"5h","remaining_fraction":0,"reset_time":"2026-01-01T01:30:00Z"},
+  {"id":"3p-limit","window":"5h","remaining_fraction":0,"reset_time":"2026-01-01T03:00:00Z"},
+  {"id":"gemini-argon-week","window":"weekly","remaining_fraction":1,"description":"active","reset_time":"2026-01-08T00:00:00Z"},
+  {"id":"gemini-carbon-hour","window":"5h","remaining_fraction":1.01,"reset_time":"1970-01-01T00:00:00Z"}
+ ]}
+ ]}}}`)
+	usage, err := parseAntigravityUsage(data, now)
+	if err != nil || usage.Available == nil || !*usage.Available || usage.PlanName != nil || len(usage.Buckets) != 8 {
+		t.Fatalf("groups: %+v %v", usage, err)
+	}
+	if usage.Buckets[0].ID != "gemini-a" || usage.Buckets[1].ID != "gemini-b" || *usage.Buckets[1].Name != "Native" {
+		t.Fatal("independent native bucket IDs lost")
+	}
+	h, w := usage.Buckets[1].Windows[0], usage.Buckets[2].Windows[0]
+	if h.Kind != "primary" || *h.DurationSeconds != 18000 || *h.UsedPercent != 87.5 || *h.RemainingPercent != 12.5 || *h.ResetAtUnixSeconds != now.Add(4*time.Hour).Unix() {
+		t.Fatalf("binding 5h: %+v", h)
+	}
+	if w.Kind != "secondary" || *w.DurationSeconds != 604800 || *w.UsedPercent != 0 || w.ResetAtUnixSeconds != nil {
+		t.Fatalf("untouched week: %+v", w)
+	}
+	if unknown := usage.Buckets[3].Windows[0]; unknown.Kind != "daily" || unknown.DurationSeconds != nil {
+		t.Fatalf("unexpected duration: %+v", unknown)
+	}
+	if *usage.Buckets[4].Windows[0].UsedPercent != 100 || *usage.Buckets[5].Windows[0].ResetAtUnixSeconds != now.Add(3*time.Hour).Unix() {
+		t.Fatal("exhausted pools lost")
+	}
+	if usage.Buckets[6].ID != "gemini-argon-week" || usage.Buckets[6].Windows[0].ResetAtUnixSeconds == nil || usage.Buckets[7].ID != "gemini-carbon-hour" || usage.Buckets[7].Windows[0].ResetAtUnixSeconds != nil || *usage.Buckets[7].Windows[0].UsedPercent != 0 {
+		t.Fatal("independent families or reset evidence lost")
+	}
+}
+
+func TestAntigravityUsageRejectsInvalidOutput(t *testing.T) {
+	for _, data := range []string{
+		`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":null}}}`,
+		`{"status":"FAILED","command":{"name":"usage","data":{"groups":[]}}}`,
+		`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"buckets":[{"id":"bad","window":"weekly","remaining_fraction":"0"}]}]}}}`,
+		`{"status":"SUCCESS","command":{"name":"other","data":{"groups":[]}}}`,
+		`{"status":"SUCCESS","conversation_id":"hidden","num_turns":1}`,
+	} {
+		if _, err := parseAntigravityUsage([]byte(data), time.Now()); err == nil {
+			t.Errorf("invalid quota accepted: %s", data)
+		}
+	}
+}
+
+func TestReadAntigravityUsage(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, scenario := range []string{"ok", "old", "verify", "sign-in", "invalid", "cancel"} {
+		t.Run(scenario, func(t *testing.T) {
+			cwd := t.TempDir()
+			opts := Options{Provider: Antigravity, Executable: executable, WorkingDirectory: cwd,
+				PrefixArgs:  []string{"-test.run=^TestAntigravityUsageProcess$", "--"},
+				Environment: []string{"AGY_USAGE_FIXTURE=" + scenario, "HOME=" + cwd},
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if scenario == "cancel" {
+				cancel()
+			}
+			usage, err := ReadAntigravityUsage(ctx, opts)
+			switch scenario {
+			case "ok":
+				if err != nil || usage.Buckets == nil || len(usage.Buckets) != 0 || usage.Available == nil || *usage.Available {
+					t.Fatalf("empty usage: %+v %v", usage, err)
+				}
+			case "old":
+				var native *acp.RequestError
+				if _, statErr := os.Stat(filepath.Join(cwd, "ran-usage")); !errors.As(err, &native) || native.Code != -32601 || !os.IsNotExist(statErr) {
+					t.Fatal("old CLI ran the usage command")
+				}
+			case "verify":
+				if !errors.Is(err, ErrAntigravityVerificationRequired) {
+					t.Fatalf("verification: %v", err)
+				}
+			case "sign-in":
+				if !errors.Is(err, ErrAntigravitySignInRequired) {
+					t.Fatalf("sign in: %v", err)
+				}
+			case "invalid":
+				if !errors.Is(err, errAntigravityUsage) || strings.Contains(err.Error(), "private") {
+					t.Fatalf("unsafe failure: %v", err)
+				}
+			case "cancel":
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("context: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestAntigravityUsageProcess(t *testing.T) {
+	scenario := os.Getenv("AGY_USAGE_FIXTURE")
+	if scenario == "" {
+		return
+	}
+	args := os.Args[slices.Index(os.Args, "--")+1:]
+	if slices.Equal(args, []string{"--version"}) {
+		if scenario == "old" {
+			fmt.Println("1.5.21")
+		} else {
+			fmt.Println("1.5.22")
+		}
+		os.Exit(0)
+	}
+	if !slices.Equal(args, []string{"usage", "--json"}) || os.Getenv("HOME") == "" || os.Getenv("SSH_CONNECTION") == "" || os.Getenv("AGY_CLI_DISABLE_AUTO_UPDATE") != "true" {
+		os.Exit(70)
+	}
+	switch scenario {
+	case "old":
+		_ = os.WriteFile("ran-usage", nil, 0600)
+	case "ok":
+		fmt.Println("startup notice")
+		fmt.Println(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[]}}}`)
+		os.Exit(0)
+	case "verify":
+		fmt.Fprintln(os.Stderr, "Eligibility check failed: private")
+	case "sign-in":
+		fmt.Println("Please sign in: private")
+	default:
+		fmt.Fprintln(os.Stderr, "private diagnostics")
+	}
+	os.Exit(1)
+}

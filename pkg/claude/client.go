@@ -46,6 +46,9 @@ type Options struct {
 	Environment []string
 	// WorkingDirectory is the real directory for account and version operations.
 	WorkingDirectory string
+	// ReadUsageToken optionally supplies the selected subscription's OAuth token
+	// for read-only usage when the installed CLI does not support get_usage.
+	ReadUsageToken func(context.Context) (string, error)
 	// Logger receives sanitized process diagnostics.
 	Logger *slog.Logger
 	// Launch contains native session constraints and resources.

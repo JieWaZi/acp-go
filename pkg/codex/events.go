@@ -174,11 +174,17 @@ func (c *Client) receiveLocked(method string, raw json.RawMessage) {
 		c.streamMessageLocked(t, event.ItemID, event.Delta)
 	case "item/reasoning/textDelta", "item/reasoning/summaryTextDelta":
 		c.queueLocked(t, acp.UpdateAgentThoughtText(event.Delta), nil)
-	case "item/commandExecution/outputDelta", "item/fileChange/outputDelta", "item/fileChange/patchUpdated":
-		c.emitToolOutputLocked(t, event)
-	case "item/mcpToolCall/progress":
+	case protocol.MethodCommandExecutionOutputDelta, "item/fileChange/outputDelta":
+		c.emitToolOutputLocked(t, method, event)
+	case protocol.MethodFileChangePatchUpdated:
+		var patch protocol.FileChangePatchUpdatedNotification
+		if event.ItemID != "" && json.Unmarshal(raw, &patch) == nil && patch.Changes != nil {
+			c.toolItemLocked(t, protocol.ThreadItem{ID: patch.ItemID, Type: "fileChange", Changes: patch.Changes}, false)
+		}
+	case protocol.MethodMCPToolCallProgress:
 		var progress protocol.MCPToolCallProgressNotification
-		if json.Unmarshal(raw, &progress) == nil && progress.Message != "" {
+		state := t.tools[event.ItemID]
+		if !state.complete && state.itemType == "mcpToolCall" && json.Unmarshal(raw, &progress) == nil && progress.Message != "" {
 			c.queueLocked(t, acp.UpdateToolCall(acp.ToolCallId(progress.ItemID), acp.WithUpdateContent([]acp.ToolCallContent{acp.ToolContent(acp.TextBlock(progress.Message))})), nil)
 		}
 
@@ -289,7 +295,7 @@ func (c *Client) receiveItemLocked(t *turn, item protocol.ThreadItem, complete b
 			}
 		}
 		c.queueLocked(t, agentMessage(item.ID, text, phase, true, replacement), nil)
-	case "commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "webSearch", "imageGeneration", "collabAgentToolCall":
+	default:
 		c.toolItemLocked(t, item, complete)
 	}
 }
@@ -783,60 +789,6 @@ func planUpdate(steps []protocol.PlanElement) acp.SessionUpdate {
 	return acp.UpdatePlan(entries...)
 }
 
-func (c *Client) toolItemLocked(t *turn, item protocol.ThreadItem, complete bool) {
-	status := acp.ToolCallStatusInProgress
-	if complete {
-		status = acp.ToolCallStatusCompleted
-		if value(item.Status) == "failed" || value(item.Status) == "declined" || item.Error != nil || item.Success != nil && !*item.Success || value(item.ExitCode) != 0 {
-			status = acp.ToolCallStatusFailed
-		}
-	}
-	previous, known := t.tools[item.ID]
-	if known && (previous == acp.ToolCallStatusCompleted || previous == acp.ToolCallStatusFailed) {
-		return
-	}
-	t.tools[item.ID] = status
-	id := acp.ToolCallId(item.ID)
-	kind, title := acp.ToolKindOther, string(item.Type)
-	var content []acp.ToolCallContent
-	var locations []acp.ToolCallLocation
-	switch item.Type {
-	case "commandExecution":
-		kind, title = acp.ToolKindExecute, value(item.Command)
-		if item.Cwd != nil {
-			locations = append(locations, acp.ToolCallLocation{Path: *item.Cwd})
-		}
-	case "fileChange":
-		kind, title = acp.ToolKindEdit, "Edit files"
-		for _, change := range item.Changes {
-			locations = append(locations, acp.ToolCallLocation{Path: change.Path})
-			if change.Diff != "" {
-				content = append(content, acp.ToolContent(acp.TextBlock(change.Diff)))
-			}
-		}
-	case "webSearch":
-		kind, title = acp.ToolKindSearch, value(item.Query)
-	case "mcpToolCall", "dynamicToolCall", "collabAgentToolCall":
-		title = value(item.Tool)
-		if server := value(item.Server); server != "" {
-			title = server + "/" + title
-		}
-	case "imageGeneration":
-		title = "Generate image"
-	}
-	if title == "" {
-		title = string(item.Type)
-	}
-	if item.AggregatedOutput != nil {
-		content = append(content, acp.ToolContent(acp.TextBlock(*item.AggregatedOutput)))
-	}
-	if !known {
-		c.queueLocked(t, acp.StartToolCall(id, title, acp.WithStartKind(kind), acp.WithStartStatus(status), acp.WithStartContent(content), acp.WithStartLocations(locations), acp.WithStartRawInput(item.Arguments), acp.WithStartRawOutput(item.Result)), nil)
-		return
-	}
-	c.queueLocked(t, acp.UpdateToolCall(id, acp.WithUpdateStatus(status), acp.WithUpdateContent(content), acp.WithUpdateLocations(locations), acp.WithUpdateRawOutput(item.Result)), nil)
-}
-
 func confirmsInput(t *turn, event turnEvent) bool {
 	if t.input.NativeInputID == nil {
 		return false
@@ -954,19 +906,23 @@ func agentMessage(id, text, phase string, complete bool, replacement *string) ac
 	return update
 }
 
-func (c *Client) emitToolOutputLocked(t *turn, event turnEvent) {
-	if _, exists := t.tools[event.ItemID]; !exists || event.Delta == "" {
+func (c *Client) emitToolOutputLocked(t *turn, method string, event turnEvent) {
+	state := t.tools[event.ItemID]
+	if state.complete || event.Delta == "" ||
+		method == protocol.MethodCommandExecutionOutputDelta && state.itemType != "commandExecution" ||
+		method == "item/fileChange/outputDelta" && state.itemType != "fileChange" {
 		return
 	}
 	key := "terminal_output_delta"
 	if c.fullTerminalOutput {
 		key = "terminal_output"
-		previous := t.toolOutput[event.ItemID]
+		previous := state.output
 		if len(previous)+len(event.Delta) > maxEarlyBytes {
 			return
 		}
 		event.Delta = previous + event.Delta
-		t.toolOutput[event.ItemID] = event.Delta
+		state.output = event.Delta
+		t.tools[event.ItemID] = state
 	}
 	update := acp.UpdateToolCall(acp.ToolCallId(event.ItemID), acp.WithUpdateContent([]acp.ToolCallContent{acp.ToolContent(acp.TextBlock(event.Delta))}))
 	update.ToolCallUpdate.Meta = map[string]any{key: map[string]any{"terminal_id": event.ItemID, "data": event.Delta}}

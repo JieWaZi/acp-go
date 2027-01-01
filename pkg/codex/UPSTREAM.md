@@ -51,6 +51,14 @@ go run ./tools/protocolgen --check
 
 生成或刷新协议需要本机提供 Node.js/npm；Agent 运行时只编译和使用已提交的 Go 快照，不依赖 Node.js、npm、quicktype 或 TypeScript。
 
+## 0.179.0 回执兼容
+
+本机 `codex-cli 0.179.0` 通过 `codex app-server generate-json-schema --out <temporary-directory>` 导出的默认稳定 bundle SHA-256 为 `bf079d645b8caa20fcecc7ba21bb3699b7522e1c4d814016744014193728f46d`。请求和完整生成基线仍固定在 0.148.0。生成器 `addStableReadFields` 只补入下列可选回执字段。升级完整基线时，若这些字段已由 quicktype 生成，检查会要求清理相应适配。
+
+- `GetAccountRateLimitsResponse.ordinaryUsageAllowed` 对应 `AccountUsage.Available`，缺失时保留未知。`SpendControlLimitSnapshot.unit`、用量和上限保存在 `Extra`。`limit=unlimited` 时忽略兼容占位的剩余百分比。额度请求省略两版均允许缺省的 `params`。
+- `ThreadItem` 增补 `functionCallOutput` 的 `name` 和 `output`，以及 `imageGeneration` 的 `fileId`。字符串和多模态输出分别按原始 JSON 保留。增量事件和历史记录共用 `tools.go` 的转换逻辑。
+- 工具映射核对固定 codex-acp 的 `src/CodexToolCallMapper.ts`，并参考 [Orca 3287290 的 Codex 事件处理](https://github.com/stablyai/orca/tree/3287290d94d8ae3b96e023d6bea33891718a27a3/src/main/codex/structured/items)与[额度映射](https://github.com/stablyai/orca/tree/3287290d94d8ae3b96e023d6bea33891718a27a3/src/main/rate-limits/providers/codex)。`quota_test.go` 和 `tools_test.go` 使用模拟 app-server 验证兼容报文。
+
 ## V1 roots 与协议范围
 
 完整默认稳定 bundle 随仓库提交；`protocol.root.json` 只为 V1 运行时需要直接构造或接收的 DTO 增加具名 Go root，不再把完整上游 envelope 交给 quicktype：

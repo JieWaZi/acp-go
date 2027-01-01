@@ -490,19 +490,24 @@ func (c *Client) ReadAccountUsage(ctx context.Context) (acpmeta.AccountUsage, er
 		return acpmeta.AccountUsage{}, err
 	}
 	var native struct {
-		Single  *protocol.RateLimits                 `json:"rateLimits"`
-		Buckets map[string]protocol.RateLimits       `json:"rateLimitsByLimitId"`
-		Credits *protocol.RateLimitResetCreditsClass `json:"rateLimitResetCredits"`
+		// GetAccountRateLimitsResponse carries the multi-bucket view and account-wide facts.
+		protocol.GetAccountRateLimitsResponse
+		// Single shadows the required legacy field so a map-only reply cannot invent a bucket.
+		Single *protocol.RateLimits `json:"rateLimits"`
 	}
-	if err := c.request(ctx, "account/rateLimits/read", struct{}{}, &native); err != nil {
+	// Both 0.148 and 0.179 accept an omitted params field. Only newer servers accept {}.
+	if err := c.request(ctx, protocol.MethodAccountRateLimitsRead, nil, &native); err != nil {
 		return acpmeta.AccountUsage{}, err
 	}
-	result := acpmeta.AccountUsage{}
-	if native.Credits != nil {
-		result.ResetCredits = &acpmeta.AccountUsageResetCredits{AvailableCount: native.Credits.AvailableCount}
-		if native.Credits.Credits != nil {
-			result.ResetCredits.Details = make([]acpmeta.AccountUsageResetCredit, 0, len(native.Credits.Credits))
-			for _, credit := range native.Credits.Credits {
+	result := acpmeta.AccountUsage{Available: native.OrdinaryUsageAllowed}
+	if native.Single != nil {
+		result.PlanName = optionalText(string(value(native.Single.PlanType)))
+	}
+	if credits := native.RateLimitResetCredits; credits != nil {
+		result.ResetCredits = &acpmeta.AccountUsageResetCredits{AvailableCount: credits.AvailableCount}
+		if credits.Credits != nil {
+			result.ResetCredits.Details = make([]acpmeta.AccountUsageResetCredit, 0, len(credits.Credits))
+			for _, credit := range credits.Credits {
 				if credit.ID == "" {
 					return acpmeta.AccountUsage{}, errors.New("Codex reset credit has no identity")
 				}
@@ -513,17 +518,21 @@ func (c *Client) ReadAccountUsage(ctx context.Context) (acpmeta.AccountUsage, er
 			}
 		}
 	}
-	if native.Buckets == nil && native.Single != nil {
+	buckets := native.RateLimitsByLimitID
+	if buckets == nil && native.Single != nil {
 		id := value(native.Single.LimitID)
 		if id == "" {
 			id = "codex"
 		}
-		native.Buckets = map[string]protocol.RateLimits{id: *native.Single}
+		buckets = map[string]protocol.RateLimits{id: *native.Single}
 	}
-	if native.Buckets != nil {
-		result.Buckets = make([]acpmeta.AccountUsageBucket, 0, len(native.Buckets))
-		for _, id := range slices.Sorted(maps.Keys(native.Buckets)) {
-			bucket, err := quotaBucket(id, native.Buckets[id])
+	if buckets != nil {
+		result.Buckets = make([]acpmeta.AccountUsageBucket, 0, len(buckets))
+		for _, id := range slices.Sorted(maps.Keys(buckets)) {
+			if result.PlanName == nil && (id == "codex" || len(buckets) == 1) {
+				result.PlanName = optionalText(string(value(buckets[id].PlanType)))
+			}
+			bucket, err := quotaBucket(id, buckets[id])
 			if err != nil {
 				return acpmeta.AccountUsage{}, err
 			}
@@ -531,6 +540,15 @@ func (c *Client) ReadAccountUsage(ctx context.Context) (acpmeta.AccountUsage, er
 		}
 	}
 	return result, nil
+}
+
+// quotaAmount keeps the original decimal precision and ignores unknown non-numeric labels.
+func quotaAmount(raw string) *json.Number {
+	var amount json.Number
+	if json.Unmarshal([]byte(raw), &amount) != nil || amount == "" {
+		return nil
+	}
+	return &amount
 }
 
 func quotaBucket(id string, native protocol.RateLimits) (acpmeta.AccountUsageBucket, error) {
@@ -551,7 +569,19 @@ func quotaBucket(id string, native protocol.RateLimits) (acpmeta.AccountUsageBuc
 		return pointer(float64(*raw)), nil
 	}
 	if item := native.IndividualLimit; item != nil {
-		remaining, err := percent(item.RemainingPercent)
+		extra := &acpmeta.AccountUsageExtra{Unit: item.Unit, Used: quotaAmount(item.Used)}
+		remainingPercent := item.RemainingPercent
+		if item.Limit == "unlimited" {
+			// The server sends 100 as a compatibility placeholder for uncapped spending.
+			extra.Unlimited = pointer(true)
+			remainingPercent = nil
+		} else if extra.Limit = quotaAmount(item.Limit); extra.Limit != nil {
+			extra.Unlimited = pointer(false)
+		}
+		if extra.Unit != nil || extra.Used != nil || extra.Unlimited != nil {
+			bucket.Extra = extra
+		}
+		remaining, err := percent(remainingPercent)
 		if err != nil {
 			return bucket, err
 		}

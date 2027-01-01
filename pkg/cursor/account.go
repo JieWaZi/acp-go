@@ -427,10 +427,22 @@ func (d Dashboard) read(ctx context.Context, selection CredentialSelection) (acp
 		return usage, err
 	}
 	var plan struct {
+		// Info contains the current plan, distinct from nextUpgrade.
+		Info struct {
+			// Name is the provider's display label for this subscription.
+			Name string `json:"planName"`
+		} `json:"planInfo"`
 		// Merged chooses one combined usage slot when true.
 		Merged bool `json:"isMerged"`
 	}
-	_ = post("GetPlanInfo", &plan)
+	if err := post("GetPlanInfo", &plan); err == nil {
+		if name := strings.TrimSpace(plan.Info.Name); name != "" {
+			usage.PlanName = &name
+		}
+	} else {
+		// A partial decode of an optional response cannot decide the pool layout.
+		plan.Merged = false
+	}
 	var start, end = dashboardMillis(period.Start), dashboardMillis(period.End)
 	var reset, duration *int64
 	if end != nil {
@@ -442,16 +454,21 @@ func (d Dashboard) read(ctx context.Context, selection CredentialSelection) (acp
 		}
 	}
 	var windows []acpmeta.AccountUsageWindow
-	add := func(kind string, value *float64) {
+	add := func(kind, category string, value *float64) {
 		if value != nil && *value >= 0 {
-			windows = append(windows, acpmeta.AccountUsageWindow{Kind: kind, UsedPercent: value, DurationSeconds: duration, ResetAtUnixSeconds: reset})
+			windows = append(windows, acpmeta.AccountUsageWindow{Kind: kind, Category: category, UsedPercent: value, DurationSeconds: duration, ResetAtUnixSeconds: reset})
 		}
 	}
-	if plan.Merged || period.Usage.Auto == nil && period.Usage.API == nil {
-		add("primary", period.Usage.Total)
+	// Keep the existing primary/secondary slots for split plans. Cursor
+	// reports their combined consumption separately, not as a sum.
+	if !plan.Merged || period.Usage.Total == nil || *period.Usage.Total < 0 {
+		add("primary", "auto", period.Usage.Auto)
+		add("secondary", "api", period.Usage.API)
+	}
+	if len(windows) == 0 {
+		add("primary", "total", period.Usage.Total)
 	} else {
-		add("primary", period.Usage.Auto)
-		add("secondary", period.Usage.API)
+		add("total", "total", period.Usage.Total)
 	}
 	if len(windows) > 0 {
 		usage.Buckets = []acpmeta.AccountUsageBucket{{ID: "cursor", Windows: windows}}

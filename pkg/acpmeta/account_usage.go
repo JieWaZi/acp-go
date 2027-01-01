@@ -7,6 +7,8 @@ const AccountUsageMethod = "_account/usage"
 
 // AccountUsage contains the quota buckets returned by one native read.
 type AccountUsage struct {
+	// PlanName is the native subscription tier, when explicitly reported.
+	PlanName *string `json:"plan_name,omitempty"`
 	// Available is set only when the native provider reports quota availability.
 	Available *bool `json:"available,omitempty"`
 	// ResetCredits is the optional read-only observation of credits for resetting windows.
@@ -41,6 +43,8 @@ type AccountUsageBucket struct {
 
 // AccountUsageWindow describes one reported usage window.
 type AccountUsageWindow struct {
+	// Category identifies the metered resource independently of window order.
+	Category string `json:"category,omitempty"`
 	// Kind distinguishes the provider's primary and secondary windows.
 	Kind string `json:"kind"`
 	// UsedPercent is the reported percentage, including zero.
@@ -55,6 +59,8 @@ type AccountUsageWindow struct {
 
 // AccountUsageExtra holds the provider's optional additional allowance observation.
 type AccountUsageExtra struct {
+	// Unlimited reports an uncapped allowance independently of a bucket's credit balance.
+	Unlimited *bool `json:"unlimited,omitempty"`
 	// Enabled records the native enablement state.
 	Enabled *bool `json:"enabled,omitempty"`
 	// Used preserves the exact native numeric usage.

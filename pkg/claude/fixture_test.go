@@ -255,6 +255,12 @@ func (f *fixture) control(frame fixtureFrame) {
 			{"value": "sonnet", "displayName": "Sonnet", "supportsEffort": true, "supportedEffortLevels": []string{"low", "high"}, "supportsFastMode": true},
 			{"value": "opus", "displayName": "Opus", "supportsEffort": false, "supportsFastMode": false},
 		}}
+		if f.mode == "unsupported-usage" {
+			response.(map[string]any)["account"] = map[string]any{"apiProvider": "firstParty", "subscriptionType": "max"}
+		}
+		if f.mode == "external-usage" {
+			response.(map[string]any)["account"] = map[string]any{"apiProvider": "bedrock"}
+		}
 		if strings.HasPrefix(f.mode, "legacy-model-") {
 			response.(map[string]any)["fast_mode_disabled_reason"] = "extra_usage_disabled"
 			response.(map[string]any)["models"] = []map[string]any{
@@ -331,7 +337,21 @@ func (f *fixture) control(frame fixtureFrame) {
 	case "get_context_usage":
 		response = map[string]any{"totalTokens": 17, "rawMaxTokens": 1000}
 	case "get_usage":
-		response = map[string]any{"rate_limits_available": true, "rate_limits": map[string]any{"five_hour": map[string]any{
+		if f.mode == "rejected-usage" {
+			f.emit(map[string]any{"type": "control_response", "response": map[string]any{"subtype": "error", "request_id": frame.ID, "error": "Not permitted"}})
+			return
+		}
+		if f.mode == "unsupported-usage" || f.mode == "external-usage" {
+			f.emit(map[string]any{"type": "control_response", "response": map[string]any{
+				"subtype": "error", "request_id": frame.ID, "error": "Unsupported control request subtype: get_usage",
+			}})
+			return
+		}
+		if f.mode == "failed-usage" || f.mode == "inapplicable-usage" {
+			response = map[string]any{"rate_limits_available": f.mode == "failed-usage", "rate_limits": nil}
+			break
+		}
+		response = map[string]any{"subscription_type": "pro", "rate_limits_available": true, "rate_limits": map[string]any{"five_hour": map[string]any{
 			"utilization": 0, "resets_at": "2026-11-04T00:00:00Z",
 		}}}
 	case "interrupt":
@@ -424,6 +444,29 @@ func (f *fixture) user(frame fixtureFrame) {
 	}
 	f.active = frame.UUID
 	switch f.mode {
+	case "tool-projection":
+		f.emit(map[string]any{"type": "stream_event", "user_message_uuid": frame.UUID, "event": map[string]any{
+			"type": "content_block_start", "index": 0, "content_block": json.RawMessage(`{"type":"tool_use","id":"edit","name":"Edit","input":{}}`),
+		}})
+		f.emit(map[string]any{"type": "assistant", "user_message_uuid": frame.UUID, "uuid": "tools", "message": map[string]any{
+			"id": "tool-message", "model": f.model, "content": json.RawMessage(`[
+				{"type":"tool_use","id":"edit","name":"Edit","input":{"file_path":"/tmp/a","old_string":"a","new_string":"b"}},
+				{"type":"tool_use","id":"read","name":"Read","input":{"file_path":"/tmp/a","offset":7}},
+				{"type":"tool_use","id":"grep","name":"Grep","input":{"path":"/tmp"}},
+				{"type":"mcp_tool_use","id":"mcp","name":"lookup","input":{"key":"k"}},
+				{"type":"mcp_tool_result","tool_use_id":"mcp","content":"found"},
+				{"type":"server_tool_use","id":"server","name":"web_search","input":{"query":"q"}},
+				{"type":"web_search_tool_result","tool_use_id":"server","content":{"type":"web_search_tool_result_error","error_code":"too_many_requests"}}
+			]`),
+		}})
+		f.emit(map[string]any{"type": "user", "message": json.RawMessage(`{"role":"user","content":[{"type":"tool_result","tool_use_id":"edit","content":"edited"}]}`),
+			"tool_use_result": json.RawMessage(`{"filePath":"/tmp/a","structuredPatch":[{"newStart":7,"lines":[" keep","-a","+b"]},{"newStart":15,"lines":["+new"]}]}`),
+		})
+		f.emit(map[string]any{"type": "user", "message": json.RawMessage(`{"role":"user","content":[
+			{"type":"tool_result","tool_use_id":"read","content":"read result"},
+			{"type":"tool_result","tool_use_id":"grep","content":"grep error","is_error":true}
+		]}`), "tool_use_result": "ambiguous"})
+		f.result(frame.UUID, "done", "completed")
 	case "legacy-echo-current", "legacy-echo-early", "legacy-echo-foreign", "legacy-echo-provider", "legacy-echo-provider-origin", "legacy-echo-background", "legacy-echo-held":
 		f.emit(map[string]any{"type": "system", "subtype": "session_state_changed", "state": "running"})
 		echoID := frame.UUID

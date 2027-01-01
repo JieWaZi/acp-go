@@ -17,6 +17,8 @@ import (
 
 const maxNativeFrame = 8 << 20
 
+var errUnsupportedControl = errors.New("Claude does not support this native control")
+
 // wire owns the ordered reader, native control responses and the stdin gate.
 type wire struct {
 	// process remains owned until the session or management operation releases it.
@@ -193,6 +195,9 @@ func (w *wire) call(ctx context.Context, request any, response any, guard func()
 	}
 	readResponse := func(reply protocol.ControlResponse) error {
 		if reply.Subtype != "success" {
+			if reply.Error == "Unsupported control request subtype: get_usage" {
+				return errUnsupportedControl
+			}
 			return errors.New("Claude rejected native control")
 		}
 		if response == nil {

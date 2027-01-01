@@ -194,12 +194,24 @@ type todoEntry struct {
 }
 
 type privateProgress struct {
-	// Todos and Merge represent a snapshot or incremental update.
+	// Todos contains the reported plan entries.
 	Todos []todoEntry `json:"todos"`
-	Merge bool        `json:"merge"`
-	// Description and FilePath describe a task or image.
+	// Merge marks an incremental update.
+	Merge bool `json:"merge"`
+	// Description is the provider's task or image description.
 	Description string `json:"description"`
-	FilePath    string `json:"filePath"`
+	// FilePath is the generated output, separate from the input references.
+	FilePath string `json:"filePath"`
+	// ReferenceImagePaths names images used as inputs.
+	ReferenceImagePaths []string `json:"referenceImagePaths"`
+	// AgentID identifies the native child agent.
+	AgentID string `json:"agentId"`
+	// SubagentType is the provider-assigned agent role.
+	SubagentType string `json:"subagentType"`
+	// Model is the requested model, not evidence of actual token usage.
+	Model string `json:"model"`
+	// DurationMS is the elapsed time reported by a successful task.
+	DurationMS *int64 `json:"durationMs"`
 }
 
 func (privateProtocol) DecodeProgress(method string, raw json.RawMessage) (acpclient.Progress, error, bool) {
@@ -229,11 +241,38 @@ func (privateProtocol) DecodeProgress(method string, raw json.RawMessage) (acpcl
 		}
 		result.Plan = plan
 	} else if identity.ToolID != "" {
-		var locations []acp.ToolCallLocation
-		if wire.FilePath != "" {
-			locations = []acp.ToolCallLocation{{Path: wire.FilePath}}
+		update := acp.UpdateToolCall(identity.ToolID)
+		call := update.ToolCallUpdate
+		if wire.Description != "" {
+			call.Content = []acp.ToolCallContent{acp.ToolContent(acp.TextBlock(wire.Description))}
 		}
-		update := acp.UpdateToolCall(identity.ToolID, acp.WithUpdateContent([]acp.ToolCallContent{acp.ToolContent(acp.TextBlock(wire.Description))}), acp.WithUpdateLocations(locations))
+		// Keep only the native, displayable fields. The task prompt already
+		// belongs to the ACP tool input and can contain private instructions.
+		details := make(map[string]any)
+		if method == updateTask {
+			if wire.AgentID != "" {
+				details["agentId"] = wire.AgentID
+			}
+			if wire.SubagentType != "" {
+				details["subagentType"] = wire.SubagentType
+			}
+			if wire.Model != "" {
+				details["model"] = wire.Model
+			}
+			if wire.DurationMS != nil && *wire.DurationMS >= 0 {
+				details["durationMs"] = *wire.DurationMS
+			}
+		} else {
+			if wire.FilePath != "" {
+				call.Locations = []acp.ToolCallLocation{{Path: wire.FilePath}}
+			}
+			if len(wire.ReferenceImagePaths) > 0 {
+				details["referenceImagePaths"] = wire.ReferenceImagePaths
+			}
+		}
+		if len(details) > 0 {
+			call.Meta = map[string]any{method: details}
+		}
 		result.Update = &update
 	}
 	return result, nil, true

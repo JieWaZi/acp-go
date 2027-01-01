@@ -387,15 +387,42 @@ func (c *Client) ReadAccount(ctx context.Context) (acpmeta.AccountInfo, error) {
 // ReadAccountUsage reads native subscription windows separately from turn usage.
 func (c *Client) ReadAccountUsage(ctx context.Context) (acpmeta.AccountUsage, error) {
 	var native protocol.AccountUsageResponse
-	err := c.probe(ctx, func(ctx context.Context, w *wire, _ protocol.InitializeControlResponse) error {
-		return w.call(ctx, protocol.GetUsageControlRequest{Subtype: "get_usage", SkipBehaviors: true}, &native, nil, nil)
+	var legacy bool
+	err := c.probe(ctx, func(ctx context.Context, w *wire, init protocol.InitializeControlResponse) error {
+		err := w.call(ctx, protocol.GetUsageControlRequest{Subtype: "get_usage", SkipBehaviors: true}, &native, nil, nil)
+		if errors.Is(err, errUnsupportedControl) {
+			if c.options.ReadUsageToken == nil || c.environment("ANTHROPIC_API_KEY") != "" || c.environment("ANTHROPIC_AUTH_TOKEN") != "" ||
+				init.Account.APIProvider != "" && init.Account.APIProvider != "firstParty" {
+				return acp.NewMethodNotFound(acpmeta.AccountUsageMethod)
+			}
+			legacy = true
+			native.SubscriptionType = init.Account.SubscriptionType
+			return nil
+		}
+		return err
 	})
 	if err != nil {
 		return acpmeta.AccountUsage{}, err
 	}
-	result := acpmeta.AccountUsage{Available: native.Available}
-	if native.Available == nil || !*native.Available || native.RateLimits == nil {
+	if legacy {
+		// Release the probe before consulting the host's selected subscription.
+		op, cancel := c.managementContext(ctx, 10*time.Second)
+		defer cancel()
+		if c.ctx.Err() != nil {
+			return acpmeta.AccountUsage{}, errClosed
+		}
+		usage, err := readOAuthUsage(op, c.options.ReadUsageToken)
+		if err == nil {
+			usage.PlanName = native.SubscriptionType
+		}
+		return usage, err
+	}
+	result := acpmeta.AccountUsage{Available: native.Available, PlanName: native.SubscriptionType}
+	if native.Available == nil || !*native.Available {
 		return result, nil
+	}
+	if native.RateLimits == nil {
+		return acpmeta.AccountUsage{}, errors.New("Claude could not read plan usage")
 	}
 	bucket := acpmeta.AccountUsageBucket{ID: "rate_limits", Windows: []acpmeta.AccountUsageWindow{}}
 	result.Buckets = []acpmeta.AccountUsageBucket{}
@@ -423,13 +450,7 @@ func (c *Client) ReadAccountUsage(ctx context.Context) (acpmeta.AccountUsage, er
 			if row == nil {
 				return acpmeta.AccountUsage{}, errors.New("invalid Claude extra usage")
 			}
-			extra := acpmeta.AccountUsageBucket{ID: key, Windows: []acpmeta.AccountUsageWindow{}, Extra: &acpmeta.AccountUsageExtra{
-				Enabled: row.Enabled, Used: row.Used, Limit: row.Limit, Currency: row.Currency,
-			}}
-			if row.Utilization != nil {
-				extra.Windows = append(extra.Windows, acpmeta.AccountUsageWindow{Kind: key, UsedPercent: row.Utilization})
-			}
-			result.Buckets = append(result.Buckets, extra)
+			result.Buckets = append(result.Buckets, extraUsageBucket(*row))
 		default:
 			row := decodeOptional[protocol.QuotaWindow](raw)
 			if row == nil {
@@ -442,6 +463,16 @@ func (c *Client) ReadAccountUsage(ctx context.Context) (acpmeta.AccountUsage, er
 		result.Buckets = append([]acpmeta.AccountUsageBucket{bucket}, result.Buckets...)
 	}
 	return result, nil
+}
+
+func extraUsageBucket(row protocol.ExtraUsage) acpmeta.AccountUsageBucket {
+	extra := acpmeta.AccountUsageBucket{ID: "extra_usage", Windows: []acpmeta.AccountUsageWindow{}, Extra: &acpmeta.AccountUsageExtra{
+		Enabled: row.Enabled, Used: row.Used, Limit: row.Limit, Currency: row.Currency,
+	}}
+	if row.Utilization != nil {
+		extra.Windows = append(extra.Windows, acpmeta.AccountUsageWindow{Kind: "extra_usage", UsedPercent: row.Utilization})
+	}
+	return extra
 }
 
 func quotaWindow(kind string, row protocol.QuotaWindow) acpmeta.AccountUsageWindow {

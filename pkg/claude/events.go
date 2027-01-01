@@ -320,8 +320,10 @@ func (s *session) assistantLocked(m *protocol.AssistantMessage) {
 	if m.ParentToolUseID != nil || m.AgentID != "" {
 		if owner := s.sidechainOwnerLocked(m.AgentID, m.ParentToolUseID); owner.scope.NativeInvocationID != "" {
 			for _, block := range m.Message.Content {
-				if block.Type == "tool_use" || block.Type == "server_tool_use" {
+				if toolUseBlock(block.Type) {
 					s.startToolLocked(owner, block)
+				} else {
+					s.assistantResultLocked(owner, block)
 				}
 			}
 		}
@@ -352,8 +354,10 @@ func (s *session) assistantLocked(m *protocol.AssistantMessage) {
 			s.completeAssistantBlockLocked(inv, frame, block.Text, false, m.Aborted)
 		case "thinking":
 			s.completeAssistantBlockLocked(inv, frame, block.Thinking, true, m.Aborted)
-		case "tool_use", "server_tool_use":
+		case "tool_use", "server_tool_use", "mcp_tool_use":
 			s.assistantToolLocked(inv, block)
+		default:
+			s.assistantResultLocked(toolOwner{scope: inv.scope}, block)
 		}
 	}
 }
@@ -361,7 +365,7 @@ func (s *session) assistantLocked(m *protocol.AssistantMessage) {
 func (s *session) streamLocked(m *protocol.StreamEventMessage) {
 	if m.ParentToolUseID != nil || m.AgentID != "" {
 		block := m.Event.ContentBlock
-		if m.Event.Type == "content_block_start" && block != nil && (block.Type == "tool_use" || block.Type == "server_tool_use") {
+		if m.Event.Type == "content_block_start" && block != nil && toolUseBlock(block.Type) {
 			s.startToolLocked(s.sidechainOwnerLocked(m.AgentID, m.ParentToolUseID), *block)
 		}
 		return
@@ -399,7 +403,7 @@ func (s *session) streamLocked(m *protocol.StreamEventMessage) {
 			return
 		}
 		switch block := *e.ContentBlock; block.Type {
-		case "tool_use", "server_tool_use":
+		case "tool_use", "server_tool_use", "mcp_tool_use":
 			s.assistantToolLocked(inv, block)
 		case "text":
 			s.assistantDeltaLocked(inv, e.Index, block.Text, false)

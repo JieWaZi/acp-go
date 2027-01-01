@@ -209,6 +209,10 @@ func generate(ctx context.Context, cfg generatorConfig) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	formatted, err = addStableReadFields(formatted)
+	if err != nil {
+		return nil, err
+	}
 	// 薄适配会改变类型长度；必须再次格式化，避免生成快照携带未对齐的机械差异。
 	formatted, err = format.Source(formatted)
 	if err != nil {
@@ -230,6 +234,38 @@ func generate(ctx context.Context, cfg generatorConfig) ([]byte, error) {
 		}
 	}
 	return formatted, nil
+}
+
+// addStableReadFields 保留 0.179.0 稳定协议新增的回执字段，不改变 0.148.0 请求面。
+// 下次升级完整 schema 时拒绝重复字段，避免覆盖 quicktype 的正式生成结果。
+func addStableReadFields(generated []byte) ([]byte, error) {
+	for _, field := range []struct {
+		// dto 指向已有稳定类型。
+		dto string
+		// name 是 0.179.0 默认 schema 中的属性名。
+		name string
+		// declaration 保留缺省状态，异构输出按原始 JSON 透传。
+		declaration string
+	}{
+		{"GetAccountRateLimitsResponse", "ordinaryUsageAllowed", "OrdinaryUsageAllowed *bool"},
+		{"IndividualLimitClass", "unit", "Unit *string"},
+		{"ThreadItem", "fileId", "FileID *string"},
+		{"ThreadItem", "name", "Name *string"},
+		{"ThreadItem", "output", "Output json.RawMessage"},
+	} {
+		header := []byte("type " + field.dto + " struct {\n")
+		start := bytes.Index(generated, header)
+		if start < 0 {
+			return nil, fmt.Errorf("missing stable read DTO %s", field.dto)
+		}
+		end := bytes.Index(generated[start:], []byte("\n}"))
+		if end < 0 || bytes.Contains(generated[start:start+end], []byte(`json:"`+field.name+`"`)) || bytes.Contains(generated[start:start+end], []byte(`json:"`+field.name+`,`)) {
+			return nil, fmt.Errorf("review stable read field %s.%s", field.dto, field.name)
+		}
+		line := fmt.Sprintf("%s\t%s `json:\"%s,omitempty\"`\n", header, field.declaration, field.name)
+		generated = bytes.Replace(generated, header, []byte(line), 1)
+	}
+	return generated, nil
 }
 
 // preserveOpenJSONFields keeps open JSON fields lossless across the generated protocol.

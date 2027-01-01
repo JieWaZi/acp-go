@@ -24,6 +24,13 @@ git -C .upstream/claude-agent-acp rev-parse HEAD
 
 `protocol/protocol.go` 识别 SDK stream-json 与 control 信封，`transport.go` 管理请求关联，`launch.go` 管理每会话启动约束。`session.go`、`turn.go` 和 `native_execution.go` 按确切原生会话和本次提交处理接纳、控制与结算。文件和测试入口见 [README.md](README.md)。
 
+## 额度与工具兼容性
+
+- [Agent SDK 0.3.169](https://github.com/anthropics/claude-agent-sdk-typescript/blob/main/CHANGELOG.md#03169) 新增实验性用量查询。Claude Code 2.1.159 的隔离进程在 `initialize` 后明确拒绝 `get_usage`。若未配置 `Options.ReadUsageToken`、宿主未提供令牌、环境中指定了 API Key 或网关凭据，或 CLI 明确声明第三方后端，适配器返回 ACP 方法不支持。
+- 仅在上述旧版明确拒绝控制请求后，按 [Orca 的 OAuth 用量请求](https://github.com/stablyai/orca/blob/3287290d94d8ae3b96e023d6bea33891718a27a3/src/main/rate-limits/providers/claude/claude-oauth-usage-request.ts) 使用宿主为所选账号提供的令牌，向 `https://api.anthropic.com/api/oauth/usage` 发送一次只读 GET。禁止重定向，不自行读取、刷新或持久化令牌。原生查询失败、额度不适用和常规对话均不触发该请求。
+- `get_usage` 按 `subscription_type`、`rate_limits_available` 与 `rate_limits` 分开处理套餐、适用性和读数。适用但读数为空值时报告读取失败，确认无窗口的空对象仍是有效响应。此判断与 [OpenBot Claude 客户端](https://github.com/openbot-hub/openbot/blob/main/src/backend/claude-client.ts) 一致。
+- 工具块与结果类型对照固定版本的 [acp-agent.ts](https://github.com/agentclientprotocol/claude-agent-acp/blob/v0.70.0/src/acp-agent.ts)。同一工具由完整 assistant 块补齐流式空参数。仅在用户消息含唯一结果块时使用消息级 `tool_use_result`，Edit / Write 的 `structuredPatch` 按 [tools.ts](https://github.com/agentclientprotocol/claude-agent-acp/blob/v0.70.0/src/tools.ts) 分段映射。
+
 ## 历史同步记录
 
 - 2026-08-24：固定 claude-agent-acp v0.70.0/`d0aafb1`、ACP TS SDK 1.3.0 与 Agent SDK 0.3.232；建立原生 Go stream-json/control 窄协议、per-session CLI、fake CLI/冻结 fixture、Session/prompt/cancel/steering、事件/tool/permission/config/MCP/additional directories 和 load 历史回放追踪。

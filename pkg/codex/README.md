@@ -4,7 +4,7 @@
 
 - `client.go` 管理传输、握手、请求关联和连接生命周期。
 - `session.go` 与 `turn.go` 管理原生会话、执行接纳、取消和 steering。
-- `events.go`、`outcomes.go`、`history.go` 转换原生事件、终态和历史。
+- `events.go`、`tools.go`、`outcomes.go`、`history.go` 转换原生事件、终态和历史。
 - `management.go` 处理模型、设置、账号、配额和原生管理操作。
 - [protocol](protocol) 保存协议类型与生成定义。生成方式和来源见 [UPSTREAM.md](UPSTREAM.md)。
 

@@ -2,6 +2,7 @@ package claude
 
 import (
 	"encoding/json"
+	"strings"
 
 	acp "github.com/JieWaZi/acp-go-sdk"
 	agentclient "github.com/JieWaZi/acp-go/pkg/agentclient"
@@ -18,8 +19,13 @@ type toolOwner struct {
 }
 
 type toolRecord struct {
-	owner     toolOwner
-	name      string
+	// owner ties every update to the original invocation and child run.
+	owner toolOwner
+	// name identifies which native input and output shapes apply.
+	name string
+	// hasInput distinguishes an empty streamed start from a complete input.
+	hasInput bool
+	// completed prevents late updates from reopening the call.
 	completed bool
 }
 
@@ -238,18 +244,29 @@ func (s *session) startToolLocked(owner toolOwner, block protocol.ContentBlock) 
 	if owner.scope.NativeInvocationID == "" || block.ID == "" || len(block.ID) > 512 || block.Name == "" {
 		return nil
 	}
+	input := jsonValue(block.Input)
+	fields, _ := input.(map[string]any)
 	if existing := s.tools[block.ID]; existing != nil {
-		if existing.owner.parent == "" && existing.owner.agent == owner.agent &&
-			existing.owner.taskGeneration == owner.taskGeneration &&
-			existing.owner.scope.NativeInvocationID == owner.scope.NativeInvocationID && existing.name == block.Name {
-			existing.owner.parent = owner.parent
+		if existing.completed || existing.owner.agent != owner.agent || existing.owner.taskGeneration != owner.taskGeneration ||
+			existing.owner.scope.NativeInvocationID != owner.scope.NativeInvocationID || existing.name != block.Name ||
+			existing.owner.parent != "" && existing.owner.parent != owner.parent {
+			return nil
+		}
+		existing.owner.parent = owner.parent
+		// Claude streams a placeholder {} before the complete assistant block.
+		// Update that same tool once, without repeating its start or its plan.
+		if !existing.hasInput && len(fields) != 0 {
+			existing.hasInput = true
+			s.sendToolLocked(owner, acp.UpdateToolCall(acp.ToolCallId(block.ID), acp.WithUpdateRawInput(input),
+				acp.WithUpdateLocations(toolLocations(block.Name, block.Input))), nil)
+			s.toolPlanLocked(owner, block)
 		}
 		return nil
 	}
 	if len(s.tools) >= maxRememberedIDs {
 		return nil
 	}
-	record := &toolRecord{owner: owner, name: block.Name}
+	record := &toolRecord{owner: owner, name: block.Name, hasInput: len(fields) != 0}
 	s.tools[block.ID] = record
 	meta := map[string]any{"claude.tool": block.Name}
 	if owner.parent != "" {
@@ -260,15 +277,23 @@ func (s *session) startToolLocked(owner toolOwner, block protocol.ContentBlock) 
 	}
 	s.sendToolLocked(owner, acp.StartToolCall(acp.ToolCallId(block.ID), block.Name,
 		acp.WithStartKind(toolKind(block.Name)), acp.WithStartStatus(acp.ToolCallStatusInProgress),
-		acp.WithStartRawInput(jsonValue(block.Input)), acp.WithStartLocations(toolLocations(block.Input))), meta)
+		acp.WithStartRawInput(input), acp.WithStartLocations(toolLocations(block.Name, block.Input))), meta)
+	s.toolPlanLocked(owner, block)
+	return record
+}
+
+func (s *session) toolPlanLocked(owner toolOwner, block protocol.ContentBlock) {
 	if block.Name == "TodoWrite" && owner.parent == "" && owner.agent == "" {
 		value := decodeOptional[struct {
+			// Todos is the complete native task list, including an explicit empty list.
 			Todos []struct {
+				// Content is the displayed task text.
 				Content string
-				Status  string
+				// Status is the native progress state.
+				Status string
 			}
 		}](block.Input)
-		if value != nil {
+		if value != nil && value.Todos != nil {
 			var rows []acp.PlanEntry
 			for _, todo := range value.Todos {
 				rows = append(rows, acp.PlanEntry{Content: todo.Content, Priority: acp.PlanEntryPriorityMedium, Status: planStatus(todo.Status)})
@@ -276,24 +301,90 @@ func (s *session) startToolLocked(owner toolOwner, block protocol.ContentBlock) 
 			s.sendToolLocked(owner, acp.UpdatePlan(rows...), nil)
 		}
 	}
-	return record
+}
+
+func toolUseBlock(kind string) bool {
+	return kind == "tool_use" || kind == "server_tool_use" || kind == "mcp_tool_use"
+}
+
+func toolResultBlock(kind string) bool {
+	switch kind {
+	case "tool_result", "mcp_tool_result", "tool_search_tool_result", "web_fetch_tool_result", "web_search_tool_result",
+		"code_execution_tool_result", "bash_code_execution_tool_result", "text_editor_code_execution_tool_result":
+		return true
+	}
+	return false
 }
 
 func (s *session) toolResultsLocked(m *protocol.UserMessage) {
-	for _, block := range m.Message.Content {
-		if block.Type != "tool_result" {
+	// tool_use_result has no tool ID. Even an untracked sibling makes the
+	// message-level output ambiguous; use only per-block data in that case.
+	resultIndex := -1
+	for i, block := range m.Message.Content {
+		if toolResultBlock(block.Type) {
+			if resultIndex != -1 {
+				resultIndex = -1
+				break
+			}
+			resultIndex = i
+		}
+	}
+	for i, block := range m.Message.Content {
+		if !toolResultBlock(block.Type) {
 			continue
 		}
-		record := s.tools[block.ToolUseID]
-		if record == nil || record.completed || m.ParentToolUseID != nil && record.owner.parent != *m.ParentToolUseID {
-			continue
+		var output json.RawMessage
+		if i == resultIndex && string(m.ToolUseResult) != "null" {
+			output = m.ToolUseResult
 		}
-		record.completed = true
-		status := acp.ToolCallStatusCompleted
-		if block.IsError {
-			status = acp.ToolCallStatusFailed
+		s.finishToolLocked(block, m.ParentToolUseID, output)
+	}
+}
+
+// Assistant-side server results must belong to the same observed turn and
+// child run. Ordinary tool_result blocks are delivered on user messages.
+func (s *session) assistantResultLocked(owner toolOwner, block protocol.ContentBlock) {
+	if block.Type == "tool_result" || !toolResultBlock(block.Type) {
+		return
+	}
+	record := s.tools[block.ToolUseID]
+	if record == nil || record.owner.scope.NativeInvocationID != owner.scope.NativeInvocationID ||
+		record.owner.agent != owner.agent || record.owner.parent != owner.parent || record.owner.taskGeneration != owner.taskGeneration {
+		return
+	}
+	s.finishToolLocked(block, nil, nil)
+}
+
+func toolResultStatus(block protocol.ContentBlock) acp.ToolCallStatus {
+	if block.IsError {
+		return acp.ToolCallStatusFailed
+	}
+	// Server tools encode failures inside their result union, without is_error.
+	if block.Type != "tool_result" && block.Type != "mcp_tool_result" {
+		var result struct {
+			// Type identifies the provider's result variant.
+			Type string `json:"type"`
 		}
-		var content []acp.ToolCallContent
+		if json.Unmarshal(block.Content, &result) == nil && result.Type == block.Type+"_error" {
+			return acp.ToolCallStatusFailed
+		}
+	}
+	return acp.ToolCallStatusCompleted
+}
+
+func (s *session) finishToolLocked(block protocol.ContentBlock, parent *string, output json.RawMessage) {
+	record := s.tools[block.ToolUseID]
+	if record == nil || record.completed || parent != nil && record.owner.parent != *parent {
+		return
+	}
+	record.completed = true
+	status := toolResultStatus(block)
+	var content []acp.ToolCallContent
+	var locations []acp.ToolCallLocation
+	if status == acp.ToolCallStatusCompleted && (record.name == "Edit" || record.name == "Write") {
+		content, locations = patchContent(output)
+	}
+	if len(content) == 0 {
 		if text := decodeOptional[string](block.Content); text != nil {
 			content = append(content, acp.ToolContent(acp.TextBlock(*text)))
 		} else if parts := decodeOptional[[]protocol.ContentBlock](block.Content); parts != nil {
@@ -303,9 +394,62 @@ func (s *session) toolResultsLocked(m *protocol.UserMessage) {
 				}
 			}
 		}
-		s.sendToolLocked(record.owner, acp.UpdateToolCall(acp.ToolCallId(block.ToolUseID), acp.WithUpdateStatus(status),
-			acp.WithUpdateContent(content), acp.WithUpdateRawOutput(jsonValue(firstRaw(m.ToolUseResult, block.Content)))), nil)
 	}
+	s.sendToolLocked(record.owner, acp.UpdateToolCall(acp.ToolCallId(block.ToolUseID), acp.WithUpdateStatus(status),
+		acp.WithUpdateLocations(locations), acp.WithUpdateContent(content), acp.WithUpdateRawOutput(jsonValue(firstRaw(output, block.Content)))), nil)
+}
+
+// patchContent keeps each structuredPatch hunk separate so its line number
+// belongs to the corresponding ACP diff, even for noncontiguous edits.
+func patchContent(output json.RawMessage) ([]acp.ToolCallContent, []acp.ToolCallLocation) {
+	if len(output) == 0 || len(output) > maxTextBytes {
+		return nil, nil
+	}
+	patch := decodeOptional[struct {
+		// Path names the file Claude actually changed.
+		Path string `json:"filePath"`
+		// Hunks are ordered by position in the modified file.
+		Hunks []struct {
+			// Start is the first line in the modified file.
+			Start *int `json:"newStart"`
+			// Lines are unified diff lines with one-character prefixes.
+			Lines []string `json:"lines"`
+		} `json:"structuredPatch"`
+	}](output)
+	if patch == nil || patch.Path == "" || len(patch.Hunks) > maxObservations || len(patch.Hunks)*len(patch.Path) > maxTextBytes {
+		return nil, nil
+	}
+	var content []acp.ToolCallContent
+	var locations []acp.ToolCallLocation
+	for _, hunk := range patch.Hunks {
+		var before, after []string
+		for _, line := range hunk.Lines {
+			if len(line) == 0 {
+				return nil, nil
+			}
+			switch line[0] {
+			case '-':
+				before = append(before, line[1:])
+			case '+':
+				after = append(after, line[1:])
+			case ' ':
+				before = append(before, line[1:])
+				after = append(after, line[1:])
+			default:
+				return nil, nil
+			}
+		}
+		if len(before)+len(after) == 0 {
+			continue
+		}
+		diff := acp.ToolDiffContent(patch.Path, strings.Join(after, "\n"))
+		if len(before) > 0 {
+			diff.Diff.OldText = acp.Ptr(strings.Join(before, "\n"))
+		}
+		content = append(content, diff)
+		locations = append(locations, acp.ToolCallLocation{Path: patch.Path, Line: hunk.Start})
+	}
+	return content, locations
 }
 
 func (s *session) toolProgressLocked(m *protocol.ToolProgressMessage) {

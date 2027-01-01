@@ -3,6 +3,7 @@ package claude_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -27,7 +28,7 @@ func TestNativeSettingsAndAccountProbeWithoutPrompt(t *testing.T) {
 		t.Fatalf("account = %+v, %v", account, err)
 	}
 	quota, err := client.ReadAccountUsage(ctx)
-	if err != nil || quota.Available == nil || !*quota.Available || len(quota.Buckets) != 1 || len(quota.Buckets[0].Windows) != 1 || *quota.Buckets[0].Windows[0].UsedPercent != 0 {
+	if err != nil || quota.PlanName == nil || *quota.PlanName != "pro" || quota.Available == nil || !*quota.Available || len(quota.Buckets) != 1 || len(quota.Buckets[0].Windows) != 1 || *quota.Buckets[0].Windows[0].UsedPercent != 0 {
 		t.Fatalf("quota = %+v, %v", quota, err)
 	}
 	set := func(id, value string) []acp.SessionConfigOption {
@@ -457,5 +458,29 @@ func TestCompletePluginUsesDocumentedClaudeDirectoryOption(t *testing.T) {
 	}
 	if got := string(marker(t, ctx, filepath.Join(dir, "complete-plugin"))); got != plugin {
 		t.Fatal(got)
+	}
+}
+
+func TestClaudeUsageControlAvailability(t *testing.T) {
+	for _, mode := range []string{"unsupported-usage", "failed-usage", "inapplicable-usage"} {
+		t.Run(mode, func(t *testing.T) {
+			client, _, ctx := startClientMode(t, agentclient.HostCallbacks{}, mode, nil)
+			usage, err := client.ReadAccountUsage(ctx)
+			var request *acp.RequestError
+			switch mode {
+			case "unsupported-usage":
+				if !errors.As(err, &request) || request.Code != -32601 {
+					t.Fatalf("unsupported control = %v", err)
+				}
+			case "failed-usage":
+				if err == nil || errors.As(err, &request) {
+					t.Fatalf("missing usage with applicable quotas = %v", err)
+				}
+			case "inapplicable-usage":
+				if err != nil || usage.Available == nil || *usage.Available || usage.Buckets != nil {
+					t.Fatalf("inapplicable usage = %+v, %v", usage, err)
+				}
+			}
+		})
 	}
 }

@@ -194,7 +194,7 @@ func (s *session) permission(ctx context.Context, scope agentclient.Scope, req p
 		SessionId: s.id, Options: options, ToolCall: acp.ToolCallUpdate{
 			ToolCallId: acp.ToolCallId(req.ToolUseID), Title: &title, Kind: &kind, Status: acp.Ptr(acp.ToolCallStatusPending),
 			Meta:     map[string]any{PermissionToolNameMetaKey: req.ToolName},
-			RawInput: jsonValue(req.Input), Locations: toolLocations(req.Input),
+			RawInput: jsonValue(req.Input), Locations: toolLocations(req.ToolName, req.Input),
 		},
 	})
 	if err != nil || response.Outcome.Selected == nil || response.Outcome.Cancelled != nil {
@@ -345,11 +345,11 @@ func toolKind(name string) acp.ToolKind {
 		return acp.ToolKindEdit
 	case "Grep", "Glob":
 		return acp.ToolKindSearch
-	case "Bash":
+	case "Bash", "code_execution", "bash_code_execution":
 		return acp.ToolKindExecute
-	case "WebFetch", "WebSearch":
+	case "WebFetch", "WebSearch", "web_fetch", "web_search":
 		return acp.ToolKindFetch
-	case "TodoWrite", "Task", "Agent", "AskUserQuestion":
+	case "TodoWrite", "Task", "Agent", "AskUserQuestion", "TaskCreate", "TaskUpdate", "TaskList", "TaskGet", "ReportFindings":
 		return acp.ToolKindThink
 	case "ExitPlanMode", "EnterPlanMode":
 		return acp.ToolKindSwitchMode
@@ -358,16 +358,32 @@ func toolKind(name string) acp.ToolKind {
 	}
 }
 
-func toolLocations(raw json.RawMessage) []acp.ToolCallLocation {
+func toolLocations(name string, raw json.RawMessage) []acp.ToolCallLocation {
 	payload := decodeOptional[struct {
-		Path     string `json:"file_path"`
+		// Path is the native file operation target.
+		Path string `json:"file_path"`
+		// Notebook is the NotebookEdit target.
 		Notebook string `json:"notebook_path"`
+		// Search is the optional Grep or Glob root.
+		Search string `json:"path"`
+		// Offset identifies the first requested line of a Read.
+		Offset *int `json:"offset"`
 	}](raw)
 	if payload == nil {
 		return nil
 	}
-	if path := firstString(payload.Path, payload.Notebook); path != "" {
-		return []acp.ToolCallLocation{{Path: path}}
+	loc := acp.ToolCallLocation{Path: firstString(payload.Path, payload.Notebook)}
+	switch name {
+	case "Read":
+		loc.Line = payload.Offset
+		if loc.Line == nil {
+			loc.Line = acp.Ptr(1)
+		}
+	case "Grep", "Glob":
+		loc.Path = firstString(payload.Search, loc.Path)
+	}
+	if loc.Path != "" {
+		return []acp.ToolCallLocation{loc}
 	}
 	return nil
 }

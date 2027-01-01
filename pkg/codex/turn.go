@@ -109,10 +109,8 @@ type turn struct {
 	completedMessages map[string]struct{}
 	// observationBytes accounts retained wire updates until delivery returns.
 	observationBytes int
-	// tools maps native item IDs to their most recent observed tool status.
-	tools map[string]acp.ToolCallStatus
-	// toolOutput holds the accumulated terminal text for snapshot consumers.
-	toolOutput map[string]string
+	// tools scopes progress and completion to one native item on this turn.
+	tools map[string]toolState
 	// streamed retains bounded prefix evidence for incomplete native messages.
 	streamed map[string]*messagePrefix
 	// steerInputs retains attempted native input identities for this exact turn.
@@ -203,7 +201,7 @@ func (c *Client) installTurnLocked(ctx context.Context, s *session, compact, ret
 		session: s, compact: compact, mode: s.mode, prepare: prepare, stopPrepare: stopPrepare, native: native, stopNative: stopNative,
 		observeCtx: observeCtx, stopObserve: stopObserve, ready: make(chan struct{}), terminal: make(chan struct{}), released: make(chan struct{}),
 		updates: make(chan observation, maxPendingUpdates), observerDone: make(chan struct{}),
-		admission: agentclient.AdmissionNotAccepted, tools: make(map[string]acp.ToolCallStatus), toolOutput: make(map[string]string), streamed: make(map[string]*messagePrefix),
+		admission: agentclient.AdmissionNotAccepted, tools: make(map[string]toolState), streamed: make(map[string]*messagePrefix),
 		steerInputs: make(map[string]struct{}), completedMessages: make(map[string]struct{}),
 		turnUsage: turnUsage{model: value(s.settings.Observed.Model), previous: s.usageCheckpoint, usageGap: s.usageCheckpoint == nil || s.usageCheckpoint.disputed},
 		outcome:   agentclient.NativeOutcome{Turn: acpmeta.NativeTurn{InvocationID: newID(), Origin: acpmeta.NativeTurnOriginHost}},

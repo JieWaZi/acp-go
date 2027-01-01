@@ -236,18 +236,14 @@ func historyUpdate(row transcriptRow, block protocol.ContentBlock) (acp.SessionU
 			update.AgentThoughtChunk.MessageId = id
 			return update, true
 		}
-	case "tool_use":
+	case "tool_use", "mcp_tool_use", "server_tool_use":
 		if row.Kind == "assistant" && block.ID != "" {
 			return acp.StartToolCall(acp.ToolCallId(block.ID), block.Name, acp.WithStartKind(toolKind(block.Name)),
-				acp.WithStartRawInput(jsonValue(block.Input)), acp.WithStartLocations(toolLocations(block.Input))), true
+				acp.WithStartRawInput(jsonValue(block.Input)), acp.WithStartLocations(toolLocations(block.Name, block.Input))), true
 		}
-	case "tool_result":
-		if row.Kind == "user" && block.ToolUseID != "" {
-			status := acp.ToolCallStatusCompleted
-			if block.IsError {
-				status = acp.ToolCallStatusFailed
-			}
-			return acp.UpdateToolCall(acp.ToolCallId(block.ToolUseID), acp.WithUpdateStatus(status),
+	default:
+		if toolResultBlock(block.Type) && block.ToolUseID != "" && (row.Kind == "user" || block.Type != "tool_result") {
+			return acp.UpdateToolCall(acp.ToolCallId(block.ToolUseID), acp.WithUpdateStatus(toolResultStatus(block)),
 				acp.WithUpdateRawOutput(jsonValue(block.Content))), true
 		}
 	}

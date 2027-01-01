@@ -54,9 +54,16 @@ func (c *Client) replayHistory(ctx context.Context, s *session, inline []protoco
 			for _, text := range item.Summary {
 				updates = append(updates, acp.UpdateAgentThoughtText(text))
 			}
+		default:
+			if call := toolCall(item, value(item.Status) != "inProgress"); call != nil {
+				updates = append(updates, acp.SessionUpdate{ToolCall: call})
+			}
 		}
 		for _, update := range updates {
-			notification := acp.SessionNotification{SessionId: s.id, Update: update, Meta: messageMeta(item.ID, acpmeta.MessagePhaseUnknown, true, nil)}
+			notification := acp.SessionNotification{SessionId: s.id, Update: update}
+			if update.ToolCall == nil {
+				notification.Meta = messageMeta(item.ID, acpmeta.MessagePhaseUnknown, true, nil)
+			}
 			if err := c.host.Observe(ctx, agentclient.Scope{SessionID: s.id}, notification); err != nil {
 				return err
 			}

@@ -83,6 +83,10 @@ func TestAppServerFixture(t *testing.T) {
 				ack(map[string]any{"account": nil, "requiresOpenaiAuth": false})
 			}
 		case "account/rateLimits/read":
+			if reply := quotaReplies[mode]; reply != "" {
+				ack(json.RawMessage(reply))
+				continue
+			}
 			if mode == "autonomous" || mode == "autonomous_after_terminal" {
 				nativeTurn = "native-autonomous"
 				emit("turn/started", turn("inProgress"))
@@ -133,6 +137,10 @@ func TestAppServerFixture(t *testing.T) {
 		case "thread/turns/list":
 			ack(map[string]any{"data": []any{map[string]any{"id": "history-turn"}}})
 		case "thread/items/list":
+			if mode == "tool_projection" {
+				ack(map[string]any{"data": []any{map[string]any{"turnId": "history-turn", "item": json.RawMessage(toolHistoryItem)}}})
+				continue
+			}
 			ack(map[string]any{"data": []any{map[string]any{"turnId": "history-turn", "item": map[string]any{"id": "history-user", "type": "userMessage", "content": []any{map[string]any{"type": "text", "text": "past input"}}}}}})
 		case "thread/archive", "thread/unarchive":
 			archived = call.Method == "thread/archive"
@@ -222,6 +230,19 @@ func TestAppServerFixture(t *testing.T) {
 			if mode == "settings_transition" && turnNumber == 3 {
 				emit("thread/settings/updated", map[string]any{"threadId": "thread-1",
 					"threadSettings": map[string]any{"model": "standard", "serviceTier": "default"}})
+			}
+			if mode == "tool_projection" {
+				ack(turn("inProgress"))
+				for _, event := range toolEvents {
+					var params map[string]any
+					if json.Unmarshal([]byte(event.params), &params) != nil {
+						os.Exit(2)
+					}
+					params["threadId"], params["turnId"] = "thread-1", nativeTurn
+					emit(event.method, params)
+				}
+				emit("turn/completed", turn("completed"))
+				continue
 			}
 			if mode == "message_reconciliation" {
 				ack(turn("inProgress"))
