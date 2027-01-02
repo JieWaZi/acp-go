@@ -233,7 +233,7 @@ type turnEvents struct {
 	modelCounters map[string]tokenTotals
 	// attributionUnknown omits model decomposition when identities are incomplete.
 	attributionUnknown bool
-	// tools tracks native tool calls that are still in progress.
+	// tools maps active calls to whether their arguments have been delivered.
 	tools map[acp.ToolCallId]bool
 
 	// delivery queues bounded, ordered host observations.
@@ -387,12 +387,13 @@ func (e *turnEvents) endCompaction(event nativeEvent, size int) {
 // The invocation counters accumulate independently, including tool-loop steps.
 func (e *turnEvents) observeContext(msg nativeMessage) {
 	u := msg.Usage
-	if u == nil || u.Output == nil || *u.Output < 0 || msg.StopReason == "error" || msg.StopReason == "aborted" || e.compacting != "" {
+	if u == nil || msg.StopReason == "error" || msg.StopReason == "aborted" || e.compacting != "" {
 		return
 	}
 	var total int64
-	// Generated output belongs to the invocation ledger, not this input estimate.
-	for _, count := range []*int64{u.Input, u.CacheRead, u.CacheWrite} {
+	// Pi keeps the completed assistant response in the active context.
+	// Its reasoning tokens are already included in output.
+	for _, count := range []*int64{u.Input, u.CacheRead, u.CacheWrite, u.Output} {
 		if count == nil || *count < 0 || *count > 1<<53-1-total {
 			return
 		}
@@ -405,6 +406,21 @@ func (e *turnEvents) observeContext(msg nativeMessage) {
 	if window := e.session.contextWindow; window > 0 && window <= math.MaxInt && total <= math.MaxInt {
 		e.outcome.ContextUsage.WindowTokens = pointer(window)
 		e.observe(acp.SessionUpdate{UsageUpdate: &acp.SessionUsageUpdate{Meta: map[string]any{acpmeta.ContextEstimatedKey: true}, Used: int(total), Size: int(window)}}, 0)
+	}
+}
+
+func nativeToolKind(name string) acp.ToolKind {
+	switch name {
+	case "bash":
+		return acp.ToolKindExecute
+	case "read":
+		return acp.ToolKindRead
+	case "edit", "write":
+		return acp.ToolKindEdit
+	case "find", "grep", "ls":
+		return acp.ToolKindSearch
+	default:
+		return acp.ToolKindOther
 	}
 }
 
@@ -445,14 +461,15 @@ func (e *turnEvents) output(event nativeEvent, size int) {
 		}
 		e.messageID = ""
 	case "tool_execution_start":
-		if event.ToolID == "" || e.tools[event.ToolID] {
+		if _, active := e.tools[event.ToolID]; event.ToolID == "" || active {
 			return
 		}
-		e.tools[event.ToolID] = true
+		e.tools[event.ToolID] = len(event.Args) != 0 && string(event.Args) != "null"
 		e.outcome.ObservedOutput = true
-		e.observe(acp.StartToolCall(event.ToolID, event.ToolName, acp.WithStartStatus(acp.ToolCallStatusInProgress), acp.WithStartRawInput(event.Args)), size)
+		e.observe(acp.StartToolCall(event.ToolID, event.ToolName, acp.WithStartKind(nativeToolKind(event.ToolName)), acp.WithStartStatus(acp.ToolCallStatusInProgress), acp.WithStartRawInput(event.Args)), size)
 	case "tool_execution_update", "tool_execution_end":
-		if !e.tools[event.ToolID] {
+		sentArgs, active := e.tools[event.ToolID]
+		if !active {
 			return
 		}
 		status := acp.ToolCallStatusInProgress
@@ -473,6 +490,14 @@ func (e *turnEvents) output(event nativeEvent, size int) {
 			blocks = append(blocks, acp.ToolContent(block))
 		}
 		update := acp.UpdateToolCall(event.ToolID, acp.WithUpdateStatus(status), acp.WithUpdateContent(blocks))
+		// Pi repeats the arguments on partial snapshots. Publish late arguments
+		// once, then let the authoritative final event supply any corrections.
+		if (!sentArgs || event.Type == "tool_execution_end") && len(event.Args) != 0 && string(event.Args) != "null" {
+			update.ToolCallUpdate.RawInput = event.Args
+			if event.Type != "tool_execution_end" {
+				e.tools[event.ToolID] = true
+			}
+		}
 		if status == acp.ToolCallStatusCompleted && event.ToolName == "edit" && event.Result != nil {
 			var detail struct {
 				// Patch is the unified diff confirmed by Pi for this edit.

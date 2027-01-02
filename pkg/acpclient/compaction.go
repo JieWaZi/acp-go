@@ -6,6 +6,17 @@ import (
 	"github.com/JieWaZi/acp-go/pkg/acpmeta"
 )
 
+// A single explicit control may produce progress and a terminal report.
+// Multiple native IDs cannot be attributed to one manual command.
+func (t *turn) manualCompaction() *acpmeta.ContextCompaction {
+	if t.manualCompact && len(t.compactions) == 1 {
+		for _, b := range t.compactions {
+			return &b
+		}
+	}
+	return nil
+}
+
 // recordCompactionLocked folds standard and dialect reports into one boundary per
 // native ID. A completed, failed or cancelled attempt cannot be reopened.
 func (c *Client) recordCompactionLocked(s *session, b acpmeta.ContextCompaction, size int) {

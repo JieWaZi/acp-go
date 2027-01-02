@@ -147,7 +147,9 @@ func (c *Client) receive(frame acp.ReceiveNotification) {
 	if json.Unmarshal(frame.Params, &update.note) != nil {
 		return
 	}
-	if name := c.opts.Protocol.ToolName; name != nil && len(discriminator.ToolName) > 0 && len(discriminator.ToolName) <= 258 {
+	// The SDK version used here predates ACP's independent tool name. A
+	// provider can replace a display title repeatedly during a single call.
+	if len(discriminator.ToolName) > 0 && len(discriminator.ToolName) <= 258 {
 		var meta *map[string]any
 		if call := update.note.Update.ToolCall; call != nil {
 			meta = &call.Meta
@@ -155,11 +157,14 @@ func (c *Client) receive(frame acp.ReceiveNotification) {
 			meta = &change.Meta
 		}
 		var rawName string
-		if meta != nil && json.Unmarshal(discriminator.ToolName, &rawName) == nil && rawName != "" {
+		if meta != nil && json.Unmarshal(discriminator.ToolName, &rawName) == nil && rawName != "" && !strings.ContainsAny(rawName, " \t\r\n\x00") {
+			if name := c.opts.Protocol.ToolName; name != nil {
+				rawName = name(rawName)
+			}
 			if *meta == nil {
 				*meta = make(map[string]any)
 			}
-			(*meta)[acpmeta.ToolNameKey] = name(rawName)
+			(*meta)[acpmeta.ToolNameKey] = rawName
 		}
 	}
 	if read := c.opts.Protocol.ReadCompaction; read != nil {
@@ -408,6 +413,11 @@ func (c *Client) foldTurnUpdateLocked(t *turn, update receivedUpdate) {
 	}
 	if update.usage != nil {
 		used, size := nonnegative(update.usage.Used), nonnegative(update.usage.Size)
+		// Credit-only frames (notably CodeBuddy generation and team costs)
+		// report 0/0. Never pair that placeholder with a previous window.
+		if update.usage.Size != nil && *update.usage.Size <= 0 {
+			used = nil
+		}
 		if size != nil && *size > 0 {
 			if adjust := c.opts.Protocol.WorkingWindow; adjust != nil {
 				if model := modelOption(t.session.config.options); model != nil {

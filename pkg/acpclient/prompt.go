@@ -225,7 +225,7 @@ func (c *Client) runPrompt(t *turn, request acp.PromptRequest, options agentclie
 		}
 	}
 	var settleJournal func(context.Context, PromptJournalReceipt) PromptJournalEvidence
-	if capture := c.opts.Protocol.CapturePromptJournal; !t.manualCompact && capture != nil {
+	if capture := c.opts.Protocol.CapturePromptJournal; capture != nil {
 		scope := PromptJournalScope{Version: c.verifiedNativeVersion(), SessionID: t.session.id, Cwd: t.session.cwd}
 		if c.initialized.AgentInfo == nil {
 			scope.LauncherVersion = c.version
@@ -287,16 +287,23 @@ func (c *Client) runPrompt(t *turn, request acp.PromptRequest, options agentclie
 	operationErr := promptOperationError(c, r, t.session.id)
 	preAcceptanceRejection := c.preAcceptanceRejection(r.PeerErr, t.session.id)
 	var journal PromptJournalEvidence
+	var receipt PromptJournalReceipt
 	if c.opts.Protocol.PostPromptReports != nil {
+		c.waitPromptReport(t)
 		c.mu.Lock()
-		// The background control has no main-agent turn in the prompt journal.
-		if len(t.compactions) > 0 && c.opts.Protocol.PostPromptReports(c.verifiedNativeVersion()) {
+		// A background control has no ordinary turn. Only attribute separate
+		// summary charges to a confirmed, unambiguous manual command.
+		if b := t.manualCompaction(); b != nil && b.Status == "" {
+			receipt.Compaction = b
+		} else if len(t.compactions) > 0 && c.opts.Protocol.PostPromptReports(c.verifiedNativeVersion()) {
 			settleJournal = nil
 		}
 		c.mu.Unlock()
 	}
+	if t.manualCompact && receipt.Compaction == nil {
+		settleJournal = nil
+	}
 	if settleJournal != nil && !preAcceptanceRejection && r.Write.BytesWritten > 0 && r.Write.BytesWritten == r.Write.FrameBytes {
-		var receipt PromptJournalReceipt
 		if r.ResultValid && knownStopReason(r.Result.StopReason) {
 			receipt.StopReason = &r.Result.StopReason
 			c.mu.Lock()
@@ -306,9 +313,6 @@ func (c *Client) runPrompt(t *turn, request acp.PromptRequest, options agentclie
 			c.mu.Unlock()
 		}
 		journal = settleJournal(c.ctx, receipt)
-	}
-	if c.opts.Protocol.PostPromptReports != nil {
-		c.waitPromptReport(t)
 	}
 	c.mu.Lock()
 	if !t.terminal {
@@ -381,14 +385,12 @@ func (c *Client) runPrompt(t *turn, request acp.PromptRequest, options agentclie
 		}
 	}
 	c.finishCompactionsLocked(t)
-	if t.manualCompact && t.outcome != nil && len(t.compactions) == 1 {
-		for _, b := range t.compactions {
-			if b.Status == "" && b.TokensAfter == 0 && t.contextUsage.UsedTokens != nil {
-				b.TokensAfter = *t.contextUsage.UsedTokens
-				b.EstimatedAfter = t.contextUsage.Estimated
-			}
-			t.outcome.Compaction = &b
+	if b := t.manualCompaction(); b != nil && t.outcome != nil {
+		if b.Status == "" && b.TokensAfter == 0 && t.contextUsage.UsedTokens != nil {
+			b.TokensAfter = *t.contextUsage.UsedTokens
+			b.EstimatedAfter = t.contextUsage.Estimated
 		}
+		t.outcome.Compaction = b
 	}
 	c.sealDeliveryLocked(t.delivery)
 	outcome := t.outcome

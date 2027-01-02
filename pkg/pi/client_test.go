@@ -292,7 +292,8 @@ func TestPiCompactionCountsAndContext(t *testing.T) {
 			t.Errorf("%s: no paired compaction: %+v", prompt, boundaries)
 			continue
 		}
-		if prompt == "auto" && (boundaries[0].TokensBefore != 77 || !boundaries[0].EstimatedBefore) {
+		// The last request occupies 70 input + 5 cached + 2 written + 2 output.
+		if prompt == "auto" && (boundaries[0].TokensBefore != 79 || !boundaries[0].EstimatedBefore) {
 			t.Errorf("missing estimated pre-compaction sample: %+v", boundaries[0])
 		}
 		end := boundaries[1]
@@ -311,7 +312,7 @@ func TestPiCompactionCountsAndContext(t *testing.T) {
 			}
 		}
 		usage := out.ContextUsage
-		if usage.UsedTokens == nil || usage.WindowTokens == nil || *usage.WindowTokens != 200 || len(live) < 2 || live[0].Used != 77 || live[0].Meta[acpmeta.ContextEstimatedKey] != true {
+		if usage.UsedTokens == nil || usage.WindowTokens == nil || *usage.WindowTokens != 200 || len(live) < 2 || live[0].Used != 79 || live[0].Meta[acpmeta.ContextEstimatedKey] != true {
 			t.Errorf("%s: live usage %v, final %+v", prompt, live, usage)
 			continue
 		}
@@ -1086,5 +1087,33 @@ func TestPiLoadsLocalSkillPackageDuringRPCOnly(t *testing.T) {
 	}
 	if _, err = client.NewSession(t.Context(), acp.NewSessionRequest{Cwd: dir}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestToolEventsKeepNativeKindAndLateArguments(t *testing.T) {
+	for name, kind := range map[string]acp.ToolKind{"bash": acp.ToolKindExecute, "edit": acp.ToolKindEdit, "write": acp.ToolKindEdit, "grep": acp.ToolKindSearch, "ls": acp.ToolKindSearch, "find": acp.ToolKindSearch, "read": acp.ToolKindRead, "ext": acp.ToolKindOther} {
+		t.Run(name, func(t *testing.T) {
+			e := &turnEvents{session: &session{id: "s"}, outcome: &agentclient.NativeOutcome{}, tools: make(map[acp.ToolCallId]bool), delivery: make(chan observed, 4)}
+			for _, line := range []string{
+				`{"type":"agent_start"}`,
+				`{"type":"tool_execution_start","toolName":"` + name + `","toolCallId":"t"}`,
+				`{"type":"tool_execution_update","toolName":"` + name + `","toolCallId":"t","args":{"command":"pwd"},"partialResult":{"content":[{"type":"text","text":"one"}]}}`,
+				`{"type":"tool_execution_end","toolName":"` + name + `","toolCallId":"t","args":{"command":"pwd"},"result":{"content":[{"type":"text","text":"one two"}]}}`,
+			} {
+				if e.apply([]byte(line)) {
+					t.Fatalf("rejected %s", line)
+				}
+			}
+			if len(e.delivery) != 3 {
+				t.Fatalf("%d events", len(e.delivery))
+			}
+			start := (<-e.delivery).notification.Update.ToolCall
+			mid := (<-e.delivery).notification.Update.ToolCallUpdate
+			end := (<-e.delivery).notification.Update.ToolCallUpdate
+			args, _ := json.Marshal(mid.RawInput)
+			if start.Kind != kind || string(args) != `{"command":"pwd"}` || len(end.Content) != 1 || end.Content[0].Content.Content.Text.Text != "one two" {
+				t.Fatalf("kind=%s arguments=%s final=%+v", start.Kind, args, end.Content)
+			}
+		})
 	}
 }

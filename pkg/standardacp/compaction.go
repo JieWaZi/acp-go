@@ -40,6 +40,20 @@ func openCodeCompaction(u acp.SessionUpdate, _ json.RawMessage) (acpmeta.Context
 }
 
 const kimiBackgroundVersion = "2.7.3"
+
+// Kimi 2.7.3 and later 2.x releases can send the final context or compaction
+// report after the prompt reply. The session must also advertise /compact.
+func kimiBackgroundReports(version string) bool {
+	minorPatch, ok := strings.CutPrefix(version, "2.")
+	minor, patch, found := strings.Cut(minorPatch, ".")
+	if !ok || !found || minor == "" || patch == "" || strings.Trim(minor+patch, "0123456789") != "" {
+		return false
+	}
+	m, errM := strconv.Atoi(minor)
+	p, errP := strconv.Atoi(patch)
+	return errM == nil && errP == nil && (m > 7 || m == 7 && p >= 3)
+}
+
 const kimiCompactionStart = "Context compaction started — it runs in the background and the compacted context applies once it finishes."
 const kimiCount = `([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)`
 

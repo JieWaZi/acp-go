@@ -7,7 +7,27 @@ import (
 	"github.com/JieWaZi/acp-go/pkg/acpmeta"
 )
 
-// Gemini 0.67 emits <tool>__<call> with a display title and often no rawInput.
+// Gemini usually sends a display title without rawInput. It can pass a
+// model's function call ID through or generate <name>-<Date.now()>-<counter>.
+func geminiToolName(id acp.ToolCallId, meta map[string]any) string {
+	native, _ := meta["gemini-cli"].(map[string]any)
+	if meta["is_mcp_tool_call"] == true || native["mcp"] != nil {
+		return ""
+	}
+	if name := acpmeta.ToolName(meta); name != "" {
+		return name
+	}
+	if name, suffix, ok := strings.Cut(string(id), "__"); ok && suffix != "" {
+		return name
+	}
+	name, rest, _ := strings.Cut(string(id), "-")
+	when, counter, ok := strings.Cut(rest, "-")
+	if !ok || len(when) != 13 || counter == "" || strings.Trim(when, "0123456789") != "" || strings.Trim(counter, "0123456789") != "" {
+		return ""
+	}
+	return name
+}
+
 // Use the builtin name together with the ACP kind. A label alone might be
 // human prose or an unrelated MCP tool with the same title.
 func normalizeGeminiTool(update *acp.SessionUpdate) {
@@ -26,10 +46,7 @@ func normalizeGeminiTool(update *acp.SessionUpdate) {
 		return
 	}
 
-	tool, suffix, ok := strings.Cut(string(id), "__")
-	if !ok || suffix == "" || (*meta)["is_mcp_tool_call"] == true {
-		return
-	}
+	tool := geminiToolName(id, *meta)
 	var name, key, value string
 	switch {
 	case tool == "google_web_search" && kind == acp.ToolKindSearch:

@@ -7,6 +7,7 @@
 | Codex | [codex](pkg/codex) | 默认或 `--adapter codex` | `codex app-server` |
 | Claude Code | [claude](pkg/claude) | `--adapter claude` | `claude` stream-json |
 | Cursor | [cursor](pkg/cursor) | `--adapter cursor` | `cursor-agent acp` |
+| Antigravity | [standardacp](pkg/standardacp) | `--adapter antigravity` | `agy acp --process-per-session` |
 | Pi | [pi](pkg/pi) | `--adapter pi` | `pi --mode rpc` |
 | WorkBuddy | [workbuddy](pkg/workbuddy) | `--adapter workbuddy` | `codebuddy --acp` 或 `cbc --acp` |
 | Qoder | [qoder](pkg/qoder) | `--adapter qoder` | `qodercli --acp` |
@@ -40,7 +41,9 @@ SDK 从 `coder/acp-go-sdk v0.13.5` 迁入定制补丁并合并官方 main，由�
 }
 ```
 
-CLI 由用户安装并按厂商流程登录。可选执行路径使用 `CODEX_PATH`、`CLAUDE_CODE_EXECUTABLE`、`CURSOR_PATH`、`PI_PATH`、`WORKBUDDY_PATH`、`QODER_PATH`、`QODER_CN_PATH`、`KIMI_PATH`、`GEMINI_PATH`、`GROK_PATH` 或 `OPENCODE_PATH`。Pi 的 MCP bridge 通过 `PI_MCP_MODULE_PATH` 配置。
+CLI 由用户安装并按厂商流程登录。可选执行路径使用 `CODEX_PATH`、`CLAUDE_CODE_EXECUTABLE`、`CURSOR_PATH`、`ANTIGRAVITY_PATH`、`PI_PATH`、`WORKBUDDY_PATH`、`QODER_PATH`、`QODER_CN_PATH`、`KIMI_PATH`、`GEMINI_PATH`、`GROK_PATH` 或 `OPENCODE_PATH`。Pi 的 MCP bridge 通过 `PI_MCP_MODULE_PATH` 配置。
+
+订阅额度由宿主在账号管理路径按需查询。Antigravity、Gemini、Kimi、Grok 和 OpenCode Go 使用 [`standardacp.ReadAccountUsage`](pkg/standardacp/account_usage.go)，传入所选账号的完整环境和工作目录。OpenCode 需传入已检测到的 `DetectedVersion` 来区分凭据存储版本。Codex、Claude、Cursor 和 Qoder 使用各自客户端的 `ReadAccountUsage`。Pi 和 WorkBuddy 没有统一的订阅读数。订阅与单次请求的 Token 消耗、会话的上下文占用分别记录。
 
 用量采集不按 CLI 版本白名单启停：适配器尝试解析当前 ACP 回执或会话历史，以字段形状、计数关系及会话／请求身份验证消费。兼容格式在新版本继续采集；缺失或不兼容格式保留未知，不制造零值或完整覆盖。Cursor 的内存钩子按模块结构定位，结构冲突或编译内容不一致时保持原生执行。
 

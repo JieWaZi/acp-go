@@ -101,7 +101,7 @@ func captureKimiJournalLayout(ctx context.Context, scope acpclient.PromptJournal
 		return nil
 	}
 	return func(ctx context.Context, receipt acpclient.PromptJournalReceipt) acpclient.PromptJournalEvidence {
-		return settleKimiJournal(ctx, receipt.StopReason, home, relative, baseline, offset, python)
+		return settleKimiJournal(ctx, receipt, home, relative, baseline, offset, python)
 	}
 }
 
@@ -145,12 +145,24 @@ func kimiJournalPath(ctx context.Context, root *os.Root, home string, scope acpc
 	return result
 }
 
-func settleKimiJournal(ctx context.Context, reason *acp.StopReason, home, relative string, baseline os.FileInfo, offset int64, python bool) acpclient.PromptJournalEvidence {
+func settleKimiJournal(ctx context.Context, receipt acpclient.PromptJournalReceipt, home, relative string, baseline os.FileInfo, offset int64, python bool) acpclient.PromptJournalEvidence {
 	root, err := os.OpenRoot(home)
 	if err != nil {
 		return acpclient.PromptJournalEvidence{}
 	}
 	defer root.Close()
+	reason := receipt.StopReason
+	if b := receipt.Compaction; b != nil {
+		if python || reason == nil || *reason != acp.StopReasonEndTurn || b.TokensBefore <= 0 || b.TokensAfter <= 0 {
+			return acpclient.PromptJournalEvidence{}
+		}
+		scanner, file := kimiJournalAppend(root, relative, baseline, offset)
+		if scanner == nil {
+			return acpclient.PromptJournalEvidence{}
+		}
+		defer file.Close()
+		return acpclient.PromptJournalEvidence{Usage: kimiSummaryUsage(ctx, scanner, b)}
+	}
 	if reason == nil || *reason != acp.StopReasonEndTurn {
 		evidence, _, _ := scanKimiJournal(ctx, root, relative, baseline, offset, python)
 		if reason != nil && *reason == acp.StopReasonCancelled {
@@ -220,20 +232,88 @@ type kimiWireEvent struct {
 	Usage *kimiWireCounters `json:"usage"`
 }
 
-func scanKimiJournal(ctx context.Context, root *os.Root, relative string, baseline os.FileInfo, offset int64, python bool) (acpclient.PromptJournalEvidence, bool, bool) {
-	var evidence acpclient.PromptJournalEvidence
+func kimiJournalAppend(root *os.Root, relative string, baseline os.FileInfo, offset int64) (*bufio.Scanner, *os.File) {
 	file, err := openKimiJournalFile(root, relative)
 	if err != nil {
-		return evidence, false, false
+		return nil, nil
 	}
-	defer file.Close()
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() || baseline != nil && !os.SameFile(baseline, info) ||
 		info.Size() < offset || info.Size()-offset > kimiJournalLimit {
-		return evidence, false, false
+		file.Close()
+		return nil, nil
 	}
 	scanner := bufio.NewScanner(io.NewSectionReader(file, offset, info.Size()-offset))
 	scanner.Buffer(make([]byte, 4096), 8<<20)
+	return scanner, file
+}
+
+// Kimi writes summary requests as session usage, outside the conversation
+// turn. Only the matching manual begin/apply/complete sequence owns them.
+func kimiSummaryUsage(ctx context.Context, scanner *bufio.Scanner, b *acpmeta.ContextCompaction) *acpmeta.TurnUsage {
+	var usage *acpmeta.TurnUsage
+	var started, applied, completed bool
+	for scanner.Scan() {
+		var event struct {
+			// kimiWireEvent supplies the native agent, discriminator and counters.
+			kimiWireEvent
+			// Source identifies manual versus automatic compaction.
+			Source string `json:"source"`
+			// TokensBefore is the occupancy in the committed context replacement.
+			TokensBefore int64 `json:"tokensBefore"`
+			// TokensAfter is the occupancy after applying that same summary.
+			TokensAfter int64 `json:"tokensAfter"`
+		}
+		if ctx.Err() != nil || json.Unmarshal(scanner.Bytes(), &event) != nil {
+			return nil
+		}
+		if event.Agent != "main" {
+			continue
+		}
+		switch event.Type {
+		case "turn.prompt":
+			return nil
+		case "full_compaction.begin":
+			if started || event.Source != "manual" {
+				return nil
+			}
+			started = true
+		case "usage.record":
+			if !started || applied || event.Scope != "session" || event.Turn != nil || event.Usage == nil {
+				continue
+			}
+			first := usage == nil
+			if first {
+				usage = &acpmeta.TurnUsage{Source: "kimi.wire.usage", Coverage: "compaction", Model: event.Model}
+			} else if usage.Model != event.Model {
+				usage.Model = ""
+			}
+			addKimiUsage(usage, *event.Usage, first)
+		case "context.apply_compaction":
+			if !started || applied || event.TokensBefore != b.TokensBefore || event.TokensAfter != b.TokensAfter {
+				return nil
+			}
+			applied = true
+		case "full_compaction.complete":
+			if !applied || completed {
+				return nil
+			}
+			completed = true
+		}
+	}
+	if !completed || scanner.Err() != nil {
+		return nil
+	}
+	return usage
+}
+
+func scanKimiJournal(ctx context.Context, root *os.Root, relative string, baseline os.FileInfo, offset int64, python bool) (acpclient.PromptJournalEvidence, bool, bool) {
+	var evidence acpclient.PromptJournalEvidence
+	scanner, file := kimiJournalAppend(root, relative, baseline, offset)
+	if scanner == nil {
+		return evidence, false, false
+	}
+	defer file.Close()
 	var turn *int64
 	var calls int
 	source := "kimi.wire.usage"

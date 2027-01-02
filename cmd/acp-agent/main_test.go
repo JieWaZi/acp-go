@@ -746,7 +746,7 @@ func writeFakeError(encoder *json.Encoder, id json.RawMessage, code int, message
 
 // TestRegistryIncludesNativePublicAdapters checks that each explicit executable is selected without fallback.
 func TestRegistryIncludesNativePublicAdapters(t *testing.T) {
-	for _, name := range []string{"cursor", "pi", "workbuddy", "kimi", "opencode", "gemini", "grok", "qoder", "qoder-cn"} {
+	for _, name := range []string{"cursor", "antigravity", "pi", "workbuddy", "kimi", "opencode", "gemini", "grok", "qoder", "qoder-cn"} {
 		t.Run(name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "missing-"+name)
 			t.Setenv(strings.ToUpper(strings.ReplaceAll(name, "-", "_"))+"_PATH", path)

@@ -33,6 +33,9 @@ type Options struct {
 	Provider Provider
 	// Executable overrides lookup in the frozen environment.
 	Executable string
+	// DetectedVersion selects the credential store for read-only usage queries.
+	// It is not a substitute for the native ACP handshake.
+	DetectedVersion string
 	// PrefixArgs precede the CLI's native ACP or version arguments.
 	PrefixArgs []string
 	// PluginDirectories contains per-session Grok plugin roots confirmed during initialization.
@@ -134,8 +137,8 @@ func NewClient(ctx context.Context, options Options, host agentclient.HostCallba
 	case Kimi:
 		protocol.NormalizeTool = normalizeKimiTool
 		protocol.ReadCompaction = kimiCompaction
-		protocol.CompactCommand = func(version string) bool { return version == kimiBackgroundVersion }
-		protocol.PostPromptReports = func(version string) bool { return version == kimiBackgroundVersion }
+		protocol.CompactCommand = kimiBackgroundReports
+		protocol.PostPromptReports = kimiBackgroundReports
 		protocol.OpeningMode = acp.SessionModeId(policy)
 		if policy == "full-access" {
 			protocol.OpeningMode = "yolo"
@@ -187,6 +190,7 @@ func NewClient(ctx context.Context, options Options, host agentclient.HostCallba
 		}
 	case Grok:
 		protocol.NormalizeTool = normalizeGrokTool
+		protocol.CompactCommand = func(string) bool { return true }
 		protocol.FailureKind = grokFailureKind
 		protocol.Context = grokContext{}
 		protocol.StaleCompactionUsage = true
@@ -219,6 +223,7 @@ func NewClient(ctx context.Context, options Options, host agentclient.HostCallba
 		}
 	case OpenCode:
 		protocol.NormalizeTool = normalizeOpenCodeTool
+		protocol.SessionCompaction = true
 		protocol.ReadCompaction = openCodeCompaction
 		protocol.CompactCommand = func(string) bool { return true }
 		if policy == "auto" {

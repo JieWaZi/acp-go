@@ -30,6 +30,9 @@ func TestManualCompactionRequiresNativeEvidence(t *testing.T) {
 		status string
 	}{
 		{"open", standardacp.OpenCode, "compact", fmt.Sprintf(open, "completed"), acpmeta.NativeTurnCompleted},
+		{"Grok confirmed", standardacp.Grok, "compact", `[{"sessionUpdate":"compaction_update","compactionId":"g-1","status":"in_progress"},{"sessionUpdate":"compaction_update","compactionId":"g-1","status":"completed"}]`, acpmeta.NativeTurnCompleted},
+		{"Grok unsupported", standardacp.Grok, "other", "[]", ""},
+		{"Grok ordinary reply", standardacp.Grok, "compact", `[{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}]`, acpmeta.NativeTurnFailed},
 		{"open failure despite end_turn", standardacp.OpenCode, "compact", fmt.Sprintf(open, "failed"), acpmeta.NativeTurnFailed},
 		{"unconfirmed", standardacp.OpenCode, "compact", "[]", acpmeta.NativeTurnFailed},
 		{"kimi", standardacp.Kimi, "compact", "[" + kimiCompactStart + "]", acpmeta.NativeTurnCompleted},
@@ -149,7 +152,7 @@ func TestKimiVerifiedFork(t *testing.T) {
 }
 
 func TestKimiLateContext(t *testing.T) {
-	for _, version := range []string{"2.7.3", "2.0.2"} {
+	for _, version := range []string{"2.7.3", "2.11.0", "2.0.2"} {
 		t.Run(version, func(t *testing.T) {
 			t.Setenv("STANDARD_ACP_KIMI_VERSION", version)
 			t.Setenv("STANDARD_ACP_LATE_UPDATES", `[
@@ -158,7 +161,7 @@ func TestKimiLateContext(t *testing.T) {
 				{"sessionUpdate":"usage_update","used":10,"size":20}]`)
 			notes, out := replayNotifications(t, standardacp.Kimi, "[]")
 			u := out.ContextUsage
-			if version == "2.7.3" {
+			if version != "2.0.2" {
 				if len(notes) != 1 || notes[0].Update.UsageUpdate == nil || notes[0].Update.UsageUpdate.Used != 81 || u.UsedTokens == nil || *u.UsedTokens != 81 || u.WindowTokens == nil || *u.WindowTokens != 128000 {
 					t.Fatalf("late context: %+v; %d observations", u, len(notes))
 				}
@@ -171,6 +174,58 @@ func TestKimiLateContext(t *testing.T) {
 
 const kimiCompactStart = `{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Context compaction started — it runs in the background and the compacted context applies once it finishes."}}`
 const kimiCompactResult = `Compaction completed.\n- Messages compacted: 7\n- Tokens before: 14,007\n- Tokens after: 14,550`
+
+func TestKimiManualCompactionJournal(t *testing.T) {
+	const begin = `{"type":"full_compaction.begin","source":"manual","agentId":"main"}` + "\n"
+	const call = `{"type":"usage.record","agentId":"main","model":"fixture","usageScope":"session","usage":{"inputOther":98,"output":13,"inputCacheRead":5,"inputCacheCreation":0}}` + "\n"
+	const apply = `{"type":"context.apply_compaction","agentId":"main","tokensBefore":14007,"tokensAfter":14550}` + "\n"
+	const done = `{"type":"full_compaction.complete","agentId":"main"}` + "\n"
+	for name, events := range map[string]string{
+		"matched":         call + begin + call + apply + done + call,
+		"no completion":   begin + call + apply,
+		"different sizes": begin + call + `{"type":"context.apply_compaction","agentId":"main","tokensBefore":14007,"tokensAfter":43}` + "\n" + done,
+		"other prompt":    begin + `{"type":"turn.prompt","agentId":"main","turnId":2}` + "\n" + call + apply + done,
+		"two attempts":    begin + call + apply + done + begin + call + apply + done,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("KIMI_CODE_HOME", t.TempDir())
+			t.Setenv("STANDARD_ACP_KIMI_JOURNAL", "compact")
+			t.Setenv("STANDARD_ACP_COMPACT_JOURNAL", events)
+			t.Setenv("STANDARD_ACP_KIMI_VERSION", "2.7.3")
+			t.Setenv("STANDARD_ACP_COMMAND", "compact")
+			t.Setenv("STANDARD_ACP_UPDATES", "["+kimiCompactStart+"]")
+			t.Setenv("STANDARD_ACP_LATE_UPDATES", `[{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"`+kimiCompactResult+`"}}]`)
+			cwd := t.TempDir()
+			client, ctx := newFixtureClient(t, standardacp.Kimi, cwd, agentclient.HostCallbacks{})
+			if _, err := client.Initialize(ctx, acp.InitializeRequest{ProtocolVersion: 1}); err != nil {
+				t.Fatal(err)
+			}
+			sess, err := client.NewSession(ctx, acp.NewSessionRequest{Cwd: cwd})
+			if err != nil {
+				t.Fatal(err)
+			}
+			control, ok := agentclient.Compactor(client)
+			if !ok {
+				t.Fatal("missing manual control")
+			}
+			res, err := control.Compact(ctx, acpmeta.CompactRequest{SessionID: string(sess.SessionId)})
+			turn, ok := acpmeta.ReadNativeTurn(res.Meta)
+			if err != nil || !ok || res.Compaction == nil {
+				t.Fatalf("command failed: %+v %v", res, err)
+			}
+			u := turn.Usage
+			if name != "matched" {
+				if u != nil {
+					t.Fatalf("attributed unrelated session consumption: %+v", u)
+				}
+				return
+			}
+			if u == nil || u.Coverage != "compaction" || u.InputTokens == nil || *u.InputTokens != 98 || u.OutputTokens == nil || *u.OutputTokens != 13 || u.CacheReadTokens == nil || *u.CacheReadTokens != 5 {
+				t.Fatalf("lost measured summary consumption: %+v", u)
+			}
+		})
+	}
+}
 
 func TestKimiBackgroundCompaction(t *testing.T) {
 	for _, tc := range []struct {
@@ -314,5 +369,24 @@ func TestOpenCodeManualCompactionMarker(t *testing.T) {
 				t.Fatalf("start=%+v end=%+v", start, end)
 			}
 		})
+	}
+}
+
+func TestOpenCodeNegotiatesAutomaticCompactionProgress(t *testing.T) {
+	t.Setenv("STANDARD_ACP_REQUIRE_COMPACTION", "1")
+	notes, out := replayNotifications(t, standardacp.OpenCode, `[
+		{"sessionUpdate":"usage_update","used":245000,"size":260000},
+		{"sessionUpdate":"compaction_update","compactionId":"auto-1","status":"in_progress"},
+		{"sessionUpdate":"compaction_update","compactionId":"auto-1","status":"completed","summary":[{"type":"text","text":"not exposed"}]},
+		{"sessionUpdate":"usage_update","used":31500,"size":260000},
+		{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}
+	]`)
+	if len(notes) != 5 || out.ContextUsage.UsedTokens == nil || *out.ContextUsage.UsedTokens != 31500 {
+		t.Fatalf("lost progress or fresh count: %d notes %+v", len(notes), out.ContextUsage)
+	}
+	start, ok := acpmeta.ReadContextCompaction(notes[1])
+	done, end := acpmeta.ReadContextCompaction(notes[2])
+	if !ok || !end || start.Status != acpmeta.CompactionRunning || done.Status != "" || done.TokensBefore != 245000 || done.ID != start.ID {
+		t.Fatalf("invalid compaction progress: %+v %+v", start, done)
 	}
 }

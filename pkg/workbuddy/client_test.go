@@ -551,6 +551,12 @@ func TestNativeWorkBuddy(t *testing.T) {
 					"cost":  map[string]any{"amount": 2, "currency": ""},
 					"_meta": map[string]any{"usage": map[string]any{"input_tokens": 320, "output_tokens": 17, "credit": 2}},
 				})
+				// Generation tools and team credits report no occupancy in CodeBuddy 2.185.
+				update("workbuddy-session", map[string]any{
+					"sessionUpdate": "usage_update", "used": 0, "size": 0,
+					"cost":  map[string]any{"amount": 3, "currency": ""},
+					"_meta": map[string]any{"codebuddy.ai/requestCredits": 5},
+				})
 				reply(frame.ID, map[string]any{"stopReason": "refusal", "userMessageId": "native-user-message", "_meta": map[string]any{
 					"codebuddy.ai/conversationRequestId": "0198a1b2c3d47e5f8a9b0c1d2e3f4a5b",
 					"codebuddy.ai/errorMessage":          "provider error with untrusted data",

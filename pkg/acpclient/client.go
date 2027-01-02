@@ -216,7 +216,24 @@ func (c *Client) Initialize(ctx context.Context, request acp.InitializeRequest) 
 	} else {
 		conn.SetLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))
 	}
-	receipt := send[acp.InitializeResponse](conn, ctx, acp.AgentMethodInitialize, request)
+	var wire any = request
+	if c.opts.Protocol.SessionCompaction {
+		// The pinned SDK predates clientCapabilities.session. Extend only
+		// the serialized request so SDK-populated capabilities stay intact.
+		raw, err := json.Marshal(request)
+		var fields, capabilities map[string]json.RawMessage
+		if err != nil || json.Unmarshal(raw, &fields) != nil ||
+			json.Unmarshal(fields["clientCapabilities"], &capabilities) != nil || capabilities == nil {
+			return acp.InitializeResponse{}, errors.New("cannot encode ACP session capabilities")
+		}
+		capabilities["session"] = json.RawMessage(`{"compaction":{}}`)
+		fields["clientCapabilities"], err = json.Marshal(capabilities)
+		if err != nil {
+			return acp.InitializeResponse{}, err
+		}
+		wire = fields
+	}
+	receipt := send[acp.InitializeResponse](conn, ctx, acp.AgentMethodInitialize, wire)
 	if err := receiptFailure(receipt, "initialize"); err != nil {
 		return acp.InitializeResponse{}, err
 	}

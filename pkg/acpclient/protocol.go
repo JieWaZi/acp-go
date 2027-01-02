@@ -16,6 +16,8 @@ type Protocol struct {
 	SkillDescription func(acp.AvailableCommand) (string, bool)
 	// PrepareInitialize advertises a provider's documented client capability.
 	PrepareInitialize func(*acp.InitializeRequest)
+	// SessionCompaction requests explicit progress for automatic and manual compactions.
+	SessionCompaction bool
 	// ValidateInitialize verifies the selected native protocol before publication.
 	ValidateInitialize func(acp.InitializeResponse) error
 	// ReadNativeVersion reads version evidence from a provider's initialize metadata.
@@ -140,6 +142,8 @@ type PromptJournalReceipt struct {
 	StopReason *acp.StopReason
 	// NativeTurnID comes from the provider-specific evidence in that result.
 	NativeTurnID string
+	// Compaction is the confirmed manual control to match against a separate summary ledger.
+	Compaction *acpmeta.ContextCompaction
 }
 
 // PromptJournalEvidence supplements a matched invocation using native persisted facts.

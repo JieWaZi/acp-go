@@ -949,7 +949,12 @@ func TestGeminiToolIdentityAndTitleArguments(t *testing.T) {
 	{"sessionUpdate":"tool_call","kind":"search","toolCallId":"list_directory__id11","title":"src/.../pkg"},
 	{"sessionUpdate":"tool_call_update","kind":"search","toolCallId":"google_web_search__id6","title":"Searching the web for: \"label\"","status":"completed"},
 	{"sessionUpdate":"tool_call","kind":"search","toolCallId":"grep_search__id12","title":"'don\\'t' within src"},
-	{"sessionUpdate":"tool_call","kind":"search","toolCallId":"google_web_search__id13","title":"Searching the web for: \"nested\"","_meta":{"is_mcp_tool_call":true}}
+	{"sessionUpdate":"tool_call","kind":"search","toolCallId":"google_web_search__id13","title":"Searching the web for: \"nested\"","_meta":{"is_mcp_tool_call":true}},
+	{"sessionUpdate":"tool_call","kind":"search","toolCallId":"google_web_search-1798768591575-1","title":"Searching the web for: \"version 2\""},
+	{"sessionUpdate":"tool_call","kind":"execute","toolCallId":"run_shell_command-1798768591576-10","title":"git status"},
+	{"sessionUpdate":"tool_call","kind":"execute","toolCallId":"run_shell_command-not-a-call","title":"private"},
+	{"sessionUpdate":"tool_call","kind":"fetch","name":"web_fetch","toolCallId":"opaque","title":"Fetching content from: https://example.org/"},
+	{"sessionUpdate":"tool_call","kind":"search","toolCallId":"google_web_search-1798768591575-2","title":"Searching the web for: \"nested\"","_meta":{"gemini-cli":{"mcp":{"server_name":"related","tool_name":"google_web_search"}}}}
 	]`)
 	want := []struct {
 		// name is the verified builtin identity, if present.
@@ -963,6 +968,8 @@ func TestGeminiToolIdentityAndTitleArguments(t *testing.T) {
 		{"web_search", `{"query":"authoritative"}`}, {"", "null"}, {"", "null"},
 		{"web_search", "null"}, {"web_fetch", "null"}, {"list", `{"path":"src"}`},
 		{"list", "null"}, {"web_search", "null"}, {"grep", "null"}, {"", "null"},
+		{"web_search", `{"query":"version 2"}`}, {"command", `{"command":"git status"}`}, {"", "null"},
+		{"web_fetch", `{"url":"https://example.org/"}`}, {"", "null"},
 	}
 	i := 0
 	for _, u := range updates {
@@ -1129,7 +1136,7 @@ func TestStandardACPProcess(t *testing.T) {
 			version = "1.19.3"
 		}
 	}
-	if journal {
+	if journal && kimiVersion == "" {
 		version = "2.0.2"
 	} else if kimiLegacy != "" {
 		version = "1.52.0"
@@ -1208,6 +1215,13 @@ func TestStandardACPProcess(t *testing.T) {
 		result := jsonObject{}
 		switch request.Method {
 		case "initialize":
+			if provider == "opencode" && os.Getenv("STANDARD_ACP_REQUIRE_COMPACTION") == "1" {
+				client, _ := request.Params["clientCapabilities"].(jsonObject)
+				session, _ := client["session"].(jsonObject)
+				if _, ok := session["compaction"].(jsonObject); !ok {
+					os.Exit(94)
+				}
+			}
 			result = jsonObject{"protocolVersion": 1, "agentCapabilities": jsonObject{"loadSession": true,
 				"sessionCapabilities": jsonObject{"close": jsonObject{}, "list": jsonObject{}, "resume": jsonObject{}},
 				"mcpCapabilities":     jsonObject{"http": true}},
@@ -1530,6 +1544,15 @@ func TestStandardACPProcess(t *testing.T) {
 			sendUpdates(result["sessionId"], fmt.Sprintf(`[{"sessionUpdate":"available_commands_update","availableCommands":[{"name":%q,"description":"native command"}]}]`, command))
 		}
 		if raw := os.Getenv("STANDARD_ACP_LATE_UPDATES"); request.Method == "session/prompt" && raw != "" {
+			if data := os.Getenv("STANDARD_ACP_COMPACT_JOURNAL"); data != "" {
+				f, err := os.OpenFile(wire, os.O_APPEND|os.O_WRONLY, 0600)
+				if err != nil {
+					os.Exit(95)
+				}
+				if _, err := f.WriteString(data); err != nil || f.Close() != nil {
+					os.Exit(96)
+				}
+			}
 			sendUpdates("not-this-session", raw)
 			sendUpdates(request.Params["sessionId"], raw)
 		}
@@ -1563,5 +1586,60 @@ func TestGrokSessionPluginDirectoryRequiresNativeCapability(t *testing.T) {
 		if _, err := client.NewSession(t.Context(), acp.NewSessionRequest{Cwd: cwd}); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestNativeToolNameIsSeparateFromChangingTitle(t *testing.T) {
+	for _, provider := range []standardacp.Provider{standardacp.Kimi, standardacp.OpenCode, standardacp.Gemini, standardacp.Grok} {
+		t.Run(string(provider), func(t *testing.T) {
+			got, _ := replayUpdates(t, provider, `[
+				{"sessionUpdate":"tool_call","toolCallId":"a","name":"websearch","kind":"search","title":"Looking up documentation","status":"pending"},
+				{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"in_progress","title":"Looking up docs","rawInput":{"query":"release"}},
+				{"sessionUpdate":"tool_call_update","toolCallId":"a","name":"websearch","title":"3 sources","status":"completed"},
+				{"sessionUpdate":"tool_call","toolCallId":"b","name":"not an identifier","title":"Other","status":"pending"}
+			]`)
+			if len(got) != 4 || acpmeta.ToolName(got[0].ToolCall.Meta) != "websearch" || acpmeta.ToolName(got[1].ToolCallUpdate.Meta) != "" || acpmeta.ToolName(got[2].ToolCallUpdate.Meta) != "websearch" || acpmeta.ToolName(got[3].ToolCall.Meta) != "" {
+				t.Fatalf("lost or invented native tool name: %+v", got)
+			}
+		})
+	}
+}
+
+func TestKimiPendingFragmentsWithSupplementaryOutput(t *testing.T) {
+	got, _ := replayUpdates(t, standardacp.Kimi, `[
+		{"sessionUpdate":"tool_call","toolCallId":"a","title":"Bash","kind":"execute","status":"in_progress","rawOutput":{},"content":[{"type":"content","content":{"type":"text","text":"{\"command\":"}}]},
+		{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"in_progress","rawInput":{"command":"pwd"},"rawOutput":"early","content":[{"type":"content","content":{"type":"text","text":"pwd"}}]}
+	]`)
+	if len(got) != 2 || got[0].ToolCall.Status != acp.ToolCallStatusPending || len(got[0].ToolCall.Content) != 0 || *got[1].ToolCallUpdate.Status != acp.ToolCallStatusInProgress || len(got[1].ToolCallUpdate.Content) != 0 || got[1].ToolCallUpdate.RawOutput != "early" {
+		t.Fatal("argument fragments leaked through when rawOutput was present")
+	}
+}
+
+func TestKimiBuiltinSurvivesProgressTitle(t *testing.T) {
+	got, _ := replayUpdates(t, standardacp.Kimi, `[
+		{"sessionUpdate":"tool_call","toolCallId":"0:g","title":"Grep","kind":"read","status":"pending"},
+		{"sessionUpdate":"tool_call_update","toolCallId":"0:g","title":"Searching for 'token'","kind":"read","status":"in_progress","rawInput":{"pattern":"token"}},
+		{"sessionUpdate":"tool_call_update","toolCallId":"0:g","status":"completed","rawOutput":"sample.txt"},
+		{"sessionUpdate":"tool_call","toolCallId":"0:f","title":"FetchURL","kind":"other","status":"pending"},
+		{"sessionUpdate":"tool_call","toolCallId":"0:p","title":"sample.txt","kind":"read","status":"pending"},
+		{"sessionUpdate":"tool_call","toolCallId":"0:m","title":"Grep","name":"mcp__my__Grep","kind":"other","status":"pending"}
+	]`)
+	if len(got) != 6 || acpmeta.ToolName(got[0].ToolCall.Meta) != "Grep" || acpmeta.ToolName(got[1].ToolCallUpdate.Meta) != "" ||
+		acpmeta.ToolName(got[3].ToolCall.Meta) != "FetchURL" || acpmeta.ToolName(got[4].ToolCall.Meta) != "" ||
+		acpmeta.ToolName(got[5].ToolCall.Meta) != "mcp__my__Grep" {
+		t.Fatalf("lost Kimi builtin or inferred a name from an unrelated label: %+v", got)
+	}
+}
+
+func TestOpenCodeDuplicateCommandOutput(t *testing.T) {
+	got, _ := replayUpdates(t, standardacp.OpenCode, `[
+		{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed","rawOutput":{"stdout":"body","output":"body","metadata":{"exit":0,"output":"body","duration":8}}},
+		{"sessionUpdate":"tool_call_update","toolCallId":"b","status":"completed","rawOutput":{"stdout":"body","output":"another","metadata":{"output":"different"}}}
+	]`)
+	first := got[0].ToolCallUpdate.RawOutput.(map[string]any)
+	meta := first["metadata"].(map[string]any)
+	second := got[1].ToolCallUpdate.RawOutput.(map[string]any)
+	if first["stdout"] != "body" || first["exitCode"] != float64(0) || meta["duration"] != float64(8) || first["output"] != nil || meta["output"] != nil || second["output"] != "another" || second["metadata"].(map[string]any)["output"] != "different" {
+		t.Fatalf("incorrect handling of repeated output: %v, %v", first, second)
 	}
 }

@@ -864,3 +864,45 @@ func TestQoderPromptUsageExposesVerifiedInvocationTokens(t *testing.T) {
 		})
 	}
 }
+
+func TestQoderTotalStillVisibleWithAnIndependentAddOn(t *testing.T) {
+	options, _ := fixtureOptions(t, false)
+	options.ExpectedUserID = "native-id"
+	options.Environment = append(options.Environment, `ACP_FAMILY_QODER_QUOTA={"usage":{"userId":"native-id","addOnQuota":{"total":10,"used":1},"totalUsagePercentage":42}}`)
+	client, err := qoder.NewClient(t.Context(), options, agentclient.HostCallbacks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close(context.Background())
+	u, err := client.ReadAccountUsage(t.Context())
+	if err != nil || len(u.Buckets) != 2 || u.Buckets[0].ID != "totalUsagePercentage" || len(u.Buckets[0].Windows) != 1 ||
+		*u.Buckets[0].Windows[0].UsedPercent != 42 || u.Buckets[1].ID != "addOnQuota" {
+		t.Fatalf("missing subscription total: %+v %v", u, err)
+	}
+}
+
+func TestQoderBothEditionsPreservePlanAndMeasureIndependentQuota(t *testing.T) {
+	for _, region := range []string{"qoder", "qoder-cn"} {
+		t.Run(region, func(t *testing.T) {
+			options, _ := fixtureOptions(t, false)
+			options.RuntimeID = region
+			options.ExpectedUserID = "native-id"
+			options.Environment = append(options.Environment, `ACP_FAMILY_QODER_QUOTA={"usage":{"userId":"native-id","userQuota":{"total":200,"used":50},"addOnQuota":{"total":10,"remaining":0},"orgResourcePackage":{"cap":1000,"used":100,"percentage":9},"totalUsagePercentage":90}}`)
+			client, err := qoder.NewClient(t.Context(), options, agentclient.HostCallbacks{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close(context.Background())
+			u, err := client.ReadAccountUsage(t.Context())
+			if err != nil || len(u.Buckets) != 3 || u.PlanName == nil || *u.PlanName != "Pro" {
+				t.Fatalf("quota=%+v err=%v", u, err)
+			}
+			for i, want := range []float64{25, 100, 9} {
+				w := u.Buckets[i].Windows
+				if len(w) != 1 || w[0].UsedPercent == nil || *w[0].UsedPercent != want || w[0].ResetAtUnixSeconds != nil {
+					t.Fatalf("incorrect pool %d %+v", i, w)
+				}
+			}
+		})
+	}
+}

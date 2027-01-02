@@ -16,3 +16,5 @@
 升级需要重新核对模型、交互选项、MCP 参数、隐式恢复、取消与进程退出，再执行测试矩阵。
 
 2026-10-15 新增 [WorkBuddy / CodeBuddy Code](../workbuddy/UPSTREAM.md)：固定本机 2.151.0 协议证据，复用标准 `codebuddy/cbc --acp`。公开 question 在厂商包内桥接；标准面不生产私有准入或凭据材料。
+
+2027-01-02 对照 [Orca 的 ACP 适配](https://github.com/stablyai/orca/tree/f0734dfcf563e83b058bab54e1e3c691481ea4c3/src/main/acp)和[订阅读取](https://github.com/stablyai/orca/tree/f0734dfcf563e83b058bab54e1e3c691481ea4c3/src/main/rate-limits/providers)。用隔离目录和本地模型响应检查 Gemini 0.67.0、Kimi 2.7.3、OpenCode 2.0.29、Pi 0.85.1 与 CodeBuddy 2.185.0 的工具调用和用量。Kimi 手动压缩在 ACP 完成通知后核对本次追加的日志。OpenCode 声明客户端压缩能力后返回独立的进度和结果，摘要生成失败时也能返回 `end_turn`。真实订阅服务与 Grok 使用协议样本验证，未请求付费模型。

@@ -64,15 +64,16 @@ func normalizeOpenCodeTool(update *acp.SessionUpdate) {
 	if fields["stdout"] == nil && fields["stderr"] == nil && fields["output_for_prompt"] == nil {
 		if body, ok := fields["output"].(string); ok {
 			fields["stdout"] = body
+		} else if body, ok := meta["output"].(string); ok {
+			fields["stdout"] = body
+		}
+	}
+	if body, ok := fields["stdout"].(string); ok {
+		if fields["output"] == body {
 			delete(fields, "output")
 		}
-		if body, ok := meta["output"].(string); ok {
-			if fields["stdout"] == nil {
-				fields["stdout"] = body
-			}
-			if fields["stdout"] == body {
-				delete(meta, "output")
-			}
+		if meta["output"] == body {
+			delete(meta, "output")
 		}
 	}
 	if meta != nil && len(meta) == 0 {
@@ -82,6 +83,18 @@ func normalizeOpenCodeTool(update *acp.SessionUpdate) {
 
 func normalizeKimiTool(update *acp.SessionUpdate) {
 	if call := update.ToolCall; call != nil {
+		// Kimi first announces the builtin name, then replaces the title
+		// with prose. Grep and Glob can both carry the generic read kind.
+		if acpmeta.ToolName(call.Meta) == "" && call.Meta["is_mcp_tool_call"] != true {
+			switch call.Title {
+			case "Bash", "Shell", "Read", "ReadFile", "ReadMediaFile", "Write", "WriteFile", "Edit",
+				"Grep", "Glob", "FetchURL", "SearchWeb", "WebSearch", "Skill", "Agent", "AskUserQuestion":
+				if call.Meta == nil {
+					call.Meta = make(map[string]any)
+				}
+				call.Meta[acpmeta.ToolNameKey] = call.Title
+			}
+		}
 		kimiCommand(&call.Status, call.RawInput, &call.RawOutput, &call.Content)
 	} else if change := update.ToolCallUpdate; change != nil && change.Status != nil {
 		kimiCommand(change.Status, change.RawInput, &change.RawOutput, &change.Content)
@@ -90,9 +103,6 @@ func normalizeKimiTool(update *acp.SessionUpdate) {
 
 func kimiCommand(status *acp.ToolCallStatus, input any, output *any, content *[]acp.ToolCallContent) {
 	if *status == acp.ToolCallStatusPending || *status == acp.ToolCallStatusInProgress {
-		if *output != nil {
-			return
-		}
 		// Text before the tool starts consists of argument pieces, not stdout.
 		if input == nil {
 			*status = acp.ToolCallStatusPending

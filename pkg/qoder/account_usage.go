@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
+	"strings"
 
 	acp "github.com/JieWaZi/acp-go-sdk"
 	"github.com/JieWaZi/acp-go/pkg/acpmeta"
@@ -73,6 +75,9 @@ func (c *Client) ReadAccountUsage(ctx context.Context) (acpmeta.AccountUsage, er
 			return errors.New("Qoder CLI quota has no verified account identity")
 		}
 		usage = native.project()
+		if plan := strings.TrimSpace(account.Plan); validStatusID(plan) {
+			usage.PlanName = &plan
+		}
 		return nil
 	})
 	return usage, err
@@ -80,6 +85,7 @@ func (c *Client) ReadAccountUsage(ctx context.Context) (acpmeta.AccountUsage, er
 
 func (q quotaSnapshot) project() acpmeta.AccountUsage {
 	var usage acpmeta.AccountUsage
+	var planMeter bool
 	for _, row := range []struct {
 		// ID is the native quota field.
 		ID string
@@ -103,18 +109,48 @@ func (q quotaSnapshot) project() acpmeta.AccountUsage {
 		if native.Remaining != nil {
 			bucket.Balance = acp.Ptr(string(*native.Remaining))
 		}
-		if native.Percentage != nil {
-			bucket.Windows = []acpmeta.AccountUsageWindow{{Kind: "primary", UsedPercent: native.Percentage}}
+		if percent := native.usedPercent(limit); percent != nil {
+			bucket.Windows = []acpmeta.AccountUsageWindow{{Kind: "primary", UsedPercent: percent}}
+			planMeter = planMeter || row.ID == "userQuota"
 		}
 		if bucket.Extra != nil || bucket.Balance != nil || len(bucket.Windows) > 0 {
 			usage.Buckets = append(usage.Buckets, bucket)
 		}
 	}
-	if len(usage.Buckets) == 0 && q.TotalPercent != nil {
-		usage.Buckets = []acpmeta.AccountUsageBucket{{ID: "totalUsagePercentage", Windows: []acpmeta.AccountUsageWindow{
-			{Kind: "primary", UsedPercent: q.TotalPercent},
-		}}}
+	if !planMeter && q.TotalPercent != nil && *q.TotalPercent >= 0 {
+		// A separate add-on or organization meter cannot stand in for the plan.
+		total := acpmeta.AccountUsageBucket{ID: "totalUsagePercentage", Windows: []acpmeta.AccountUsageWindow{{Kind: "primary", UsedPercent: q.TotalPercent}}}
+		usage.Buckets = append([]acpmeta.AccountUsageBucket{total}, usage.Buckets...)
 	}
 	usage.Available = acp.Ptr(len(usage.Buckets) > 0)
 	return usage
+}
+
+// Prefer the provider's meter. Older views expose only quantities in the
+// same native unit, with a distinct cap for the organization pool.
+func (b quotaBucket) usedPercent(limit *json.Number) *float64 {
+	if b.Percentage != nil && *b.Percentage >= 0 {
+		return b.Percentage
+	}
+	if limit == nil || b.Used == nil && b.Remaining == nil {
+		return nil
+	}
+	total, err := limit.Float64()
+	if err != nil || total <= 0 || math.IsInf(total, 0) || math.IsNaN(total) {
+		return nil
+	}
+	var used float64
+	if b.Used != nil {
+		used, err = b.Used.Float64()
+	} else {
+		used, err = b.Remaining.Float64()
+		if used < 0 {
+			return nil
+		}
+		used = total - used
+	}
+	if err != nil || used < 0 || math.IsInf(used, 0) || math.IsNaN(used) {
+		return nil
+	}
+	return acp.Ptr(min(1, used/total) * 100)
 }

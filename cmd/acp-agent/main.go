@@ -154,6 +154,7 @@ func newRegistry(logger *slog.Logger) (*acpserver.Registry, error) {
 		nativeRegistration("qoder-cn", "QODER_CN_PATH", func(ctx context.Context, executable string, host agentclient.HostCallbacks) (agentclient.Client, error) {
 			return qoder.NewClient(ctx, qoder.Options{RuntimeID: "qoder-cn", Executable: executable, Logger: logger}, host)
 		}),
+		nativeRegistration("antigravity", "ANTIGRAVITY_PATH", standard(standardacp.Antigravity)),
 		nativeRegistration("kimi", "KIMI_PATH", standard(standardacp.Kimi)),
 		nativeRegistration("opencode", "OPENCODE_PATH", standard(standardacp.OpenCode)),
 		nativeRegistration("gemini", "GEMINI_PATH", standard(standardacp.Gemini)),
