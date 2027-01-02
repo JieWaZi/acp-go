@@ -421,12 +421,7 @@ func (c *Client) captureTerminalLocked(t *turn, native protocol.TurnElement) {
 		t.outcome.StopReason = pointer(acp.StopReasonCancelled)
 	case protocol.Failed:
 		t.outcome.Turn.Status = acpmeta.NativeTurnFailed
-		t.outcome.NativeFailure = errors.New("Codex reported a failed turn")
-		if native.Error != nil && native.Error.Message != "" {
-			if message := agentclient.NativeFailureMessage(safeDiagnostic(native.Error.Message)); message != "" {
-				t.outcome.NativeFailure = immutableNativeError(&acp.RequestError{Code: -32603, Message: message})
-			}
-		}
+		t.outcome.NativeFailure = codexTurnFailure(native.Error)
 	default:
 		return
 	}
@@ -1080,6 +1075,9 @@ func (c *Client) retainEarlyLocked(t *turn, method string, raw json.RawMessage, 
 				terminal := protocol.TurnElement{ID: event.Turn.ID, Status: event.Turn.Status}
 				if event.Turn.Error != nil {
 					terminal.Error = &protocol.Error{Message: agentclient.NativeFailureMessage(safeDiagnostic(event.Turn.Error.Message))}
+					if info := event.Turn.Error.CodexErrorInfo; codexTurnFailureKind(info) != "" {
+						terminal.Error.CodexErrorInfo = info
+					}
 				}
 				candidate.terminal = &terminal
 			}

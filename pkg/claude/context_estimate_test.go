@@ -1,13 +1,70 @@
 package claude
 
 import (
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
+	acp "github.com/JieWaZi/acp-go-sdk"
 	"github.com/JieWaZi/acp-go/pkg/acpmeta"
 	"github.com/JieWaZi/acp-go/pkg/agentclient"
 	"github.com/JieWaZi/acp-go/pkg/claude/protocol"
 )
+
+func TestContextRefusalRequiresNativeFailureEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		// message is a terminal error from Claude, never an assistant delta.
+		message string
+		// status is zero when the CLI omits its API status.
+		status int
+		// compact is an optional preceding automatic compaction result.
+		compact string
+		// want is the host-visible kind.
+		want string
+	}{
+		{"API Error: 500 upstream input token limit is 1048576 · gateway", 500, "", "context_window_exceeded"},
+		{"BadRequestError: input token limit is 1048576. Try again.", 0, "", "context_window_exceeded"},
+		{"Input exceeds the context limit (1048568 tokens). Please shorten.", 500, "", "context_window_exceeded"},
+		{"API Error: 500 input token limit is 30000 per minute", 500, "", "native_execution_failed"},
+		{strings.Repeat("x", 500) + " input token limit is 30000 (TPM)", 500, "", "native_execution_failed"},
+		{"input token limit is 1048576", 429, "", "rate_limit"},
+		{"input token limit is 1048576", 401, "", "authentication"},
+		{"input token limit is 1048576", 503, "", "native_execution_failed"},
+		{"Prompt is too long · automatic compaction failed: exhausted", 400, "exhausted", "context_window_exceeded"},
+		{"Prompt is too long", 400, "too_few_groups", "native_execution_failed"},
+		{"API Error: 529 Overloaded", 529, "exhausted", "native_execution_failed"},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			inv := &invocation{}
+			if tc.compact != "" {
+				s := session{id: "s", current: inv}
+				frame, err := protocol.DecodeMessage([]byte(`{"type":"system","session_id":"s","subtype":"status","uuid":"failure","compact_result":"failed","compact_error":"` + tc.compact + `"}`))
+				if err != nil {
+					t.Fatal(err)
+				}
+				s.observeCompactionLocked(frame.(*protocol.SystemMessage))
+			}
+			m := &protocol.ResultMessage{Subtype: "success", IsError: true, Result: tc.message}
+			if tc.status != 0 {
+				m.APIErrorStatus = &tc.status
+			}
+			_, failure := resultReason(m, inv)
+			var rpc *acp.RequestError
+			if !errors.As(failure, &rpc) || rpc.Data.(map[string]any)["errorKind"] != tc.want {
+				t.Fatalf("failure = %+v, want %s", rpc, tc.want)
+			}
+			m.IsError = false
+			if reason, err := resultReason(m, inv); err != nil || reason == nil || *reason != acp.StopReasonEndTurn {
+				t.Fatal("successful result was classified by its text")
+			}
+			m.IsError, m.TerminalReason = true, "aborted_streaming"
+			if reason, err := resultReason(m, inv); err != nil || reason == nil || *reason != acp.StopReasonCancelled {
+				t.Fatal("cancelled result was classified by its text")
+			}
+		})
+	}
+}
 
 func TestContextEstimateUsesLatestRootInput(t *testing.T) {
 	inv := &invocation{}

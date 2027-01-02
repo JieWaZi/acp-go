@@ -678,6 +678,11 @@ func safeRPCData(raw any) any {
 		return nil
 	}
 	facts := make(map[string]any)
+	if code, ok := m["codexErrorInfo"].(string); ok {
+		if kind := codexFailureKind(protocol.CodexErrorInfoEnum(code)); kind != "" {
+			facts["errorKind"] = kind
+		}
+	}
 	if resource, ok := m["resource"].(string); ok {
 		switch resource {
 		case "thread", "workspace", "workspace-template", "rollout":

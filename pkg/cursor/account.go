@@ -464,6 +464,7 @@ func (d Dashboard) read(ctx context.Context, selection CredentialSelection) (acp
 		// Merged chooses one combined usage slot when true.
 		Merged bool `json:"isMerged"`
 	}
+	var retry error
 	if err := post("GetPlanInfo", &plan); err == nil {
 		if name := strings.TrimSpace(plan.Info.Name); name != "" {
 			usage.PlanName = &name
@@ -471,10 +472,16 @@ func (d Dashboard) read(ctx context.Context, selection CredentialSelection) (acp
 	} else {
 		// A partial decode of an optional response cannot decide the pool layout.
 		plan.Merged = false
+		// The independent meter is already verified. Return it alongside
+		// a hold so the caller can back off without losing usable windows.
+		var limited *acpmeta.AccountUsageRateLimit
+		if errors.As(err, &limited) {
+			retry = limited
+		}
 	}
 	pool := period.Usage
 	if pool.Enabled != nil && !*pool.Enabled {
-		return usage, nil
+		return usage, retry
 	}
 	total := dashboardNumber(pool.Total)
 	if total == nil {
@@ -515,7 +522,7 @@ func (d Dashboard) read(ctx context.Context, selection CredentialSelection) (acp
 	if len(windows) > 0 {
 		usage.Buckets = []acpmeta.AccountUsageBucket{{ID: "cursor", Windows: windows}}
 	}
-	return usage, nil
+	return usage, retry
 }
 
 func cursorUserID(value json.Number) string {

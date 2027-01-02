@@ -92,6 +92,8 @@ type invocation struct {
 	manualCompact *input
 	// compacting tracks progress for the current root invocation only.
 	compacting bool
+	// compactionExhausted is cleared on another attempt or a confirmed boundary.
+	compactionExhausted bool
 	// boundaries deduplicates root compaction frames within this invocation.
 	boundaries map[string]bool
 	// cancelRequested guards the native cancellation transition.

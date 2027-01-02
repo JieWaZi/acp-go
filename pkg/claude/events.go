@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -312,6 +313,8 @@ func resultReason(m *protocol.ResultMessage, inv *invocation) (*acp.StopReason, 
 			kind = "rate_limit"
 		} else if m.APIErrorStatus != nil && (*m.APIErrorStatus == 401 || *m.APIErrorStatus == 403) {
 			kind = "authentication"
+		} else if contextRefusal(m, inv.compactionExhausted) {
+			kind = "context_window_exceeded"
 		}
 		return nil, nativeFailure{kind: kind, message: resultFailureMessage(m)}
 	}
@@ -324,6 +327,34 @@ func resultReason(m *protocol.ResultMessage, inv *invocation) (*acp.StopReason, 
 		}
 	}
 	return acp.Ptr(acp.StopReasonEndTurn), nil
+}
+
+var gatewayInputLimit = regexp.MustCompile(`(?im)\binput token limit is [0-9]+(?:\.?[ \t]*\r?$|\.\s)|\binput exceeds the context limit \([0-9]+ tokens\)`)
+var promptTooLong = regexp.MustCompile(`(?i)^(?:(?:the )?prompt is too long(?:$|[:.!])|request (?:size )?exceeds (?:the )?model(?:'s)? context window\b|context (?:length|window) (?:has been )?exceeded\b)`)
+
+// Only a failed root result can confirm a refusal. A failed compaction alone
+// is insufficient. A gateway may instead wrap the provider's input limit in
+// a 500 without running compaction. Match before shortening diagnostics so
+// that a trailing rate unit (e.g. "per minute") cannot be lost.
+func contextRefusal(m *protocol.ResultMessage, exhausted bool) bool {
+	message, _, _ := strings.Cut(m.Result, " · ")
+	message = strings.TrimSpace(message)
+	if (m.APIErrorStatus == nil || *m.APIErrorStatus == 500) && gatewayInputLimit.MatchString(message) {
+		return true
+	}
+	if !exhausted || m.APIErrorStatus != nil && *m.APIErrorStatus != 400 && *m.APIErrorStatus != 413 {
+		return false
+	}
+	if m.TerminalReason == "prompt_too_long" {
+		return true
+	}
+	switch m.APIErrorType {
+	case "context_length_exceeded", "context_window_exceeded", "prompt_too_long":
+		return true
+	case "", "invalid_request_error", "bad_request", "other":
+		return promptTooLong.MatchString(message)
+	}
+	return false
 }
 
 func (s *session) assistantLocked(m *protocol.AssistantMessage) {

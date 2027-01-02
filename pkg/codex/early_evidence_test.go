@@ -207,6 +207,57 @@ func TestTechnicalEvidenceUsesSameRulesAcrossACK(t *testing.T) {
 	}
 }
 
+func TestTurnFailureKindSurvivesAdmissionAndBacklog(t *testing.T) {
+	for _, tc := range []struct {
+		// info is the app-server's codexErrorInfo union.
+		info any
+		// want is the public failure kind, empty when unknown.
+		want string
+	}{
+		{"contextWindowExceeded", "context_window_exceeded"},
+		{"usageLimitExceeded", "quota_exhausted"},
+		{"projectSpendLimitExceeded", "quota_exhausted"},
+		{"unauthorized", "authentication_failed"},
+		{"rateLimitExceeded", "rate_limit"},
+		{"modelNotFound", "model_not_found"},
+		{"serverOverloaded", "overloaded"},
+		{map[string]any{"responseTooManyFailedAttempts": map[string]any{"httpStatusCode": 429}}, "rate_limit"},
+		{map[string]any{"httpConnectionFailed": map[string]any{"httpStatusCode": 503}}, "server_error"},
+		{"unknown-private", ""},
+	} {
+		for _, early := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%v/preACK=%t", tc.info, early), func(t *testing.T) {
+				c, owner := newEarlyEvidenceOwner(t)
+				if early {
+					owner.earlyBytes = maxEarlyBytes
+				} else {
+					c.bindTurnLocked(owner, "turn-1")
+				}
+				frame := evidenceTerminal("turn-1", "failed")
+				frame["turn"].(map[string]any)["error"] = map[string]any{
+					"message": "request failed", "codexErrorInfo": tc.info, "additionalDetails": "private",
+				}
+				receiveEvidence(t, c, "turn/completed", frame)
+				if early {
+					c.bindTurnLocked(owner, "turn-1")
+				}
+				var rpc *acp.RequestError
+				if !errors.As(owner.outcome.NativeFailure, &rpc) || rpc.Message != "request failed" {
+					t.Fatalf("failure: %v", owner.outcome.NativeFailure)
+				}
+				facts, _ := rpc.Data.(map[string]any)
+				kind, _ := facts["errorKind"].(string)
+				if kind != tc.want || strings.Contains(fmt.Sprint(rpc.Data), "private") {
+					t.Fatalf("failure metadata %v, want %q", rpc.Data, tc.want)
+				}
+			})
+		}
+	}
+	if got := safeRPCData(map[string]any{"codexErrorInfo": "modelNotFound", "detail": "private"}); fmt.Sprint(got) != "map[errorKind:model_not_found]" {
+		t.Fatalf("turn/start error: %v", got)
+	}
+}
+
 func TestEarlyUsagePreservesRegressionAndForeignBoundaries(t *testing.T) {
 	for _, early := range []bool{true, false} {
 		t.Run(map[bool]string{true: "before_ACK", false: "after_ACK"}[early], func(t *testing.T) {

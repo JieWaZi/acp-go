@@ -264,10 +264,16 @@ func (s *session) observeCompactionLocked(m *protocol.SystemMessage) {
 		_ = json.Unmarshal(m.Status, &status)
 		var update acpmeta.ContextCompaction
 		switch {
-		case m.CompactResult == "failed" && inv.compacting:
+		case m.CompactResult == "failed":
+			var reason string
+			inv.compactionExhausted = json.Unmarshal(m.CompactError, &reason) == nil && reason == "exhausted"
+			if !inv.compacting {
+				return
+			}
 			inv.compacting = false
 			update.Status = acpmeta.CompactionFailed
-		case m.CompactResult != "failed" && status == "compacting" && !inv.compacting:
+		case status == "compacting" && !inv.compacting:
+			inv.compactionExhausted = false
 			inv.compacting = true
 			update.Status = acpmeta.CompactionRunning
 			if used := inv.outcome.ContextUsage.UsedTokens; used != nil {
@@ -294,6 +300,7 @@ func (s *session) observeCompactionLocked(m *protocol.SystemMessage) {
 		}
 		inv.boundaries[m.UUID] = true
 		inv.compacting = false
+		inv.compactionExhausted = false
 		inv.outcome.ContextUsage.UsedTokens = nil
 		inv.outcome.ContextUsage.Estimated = false
 		var boundary acpmeta.ContextCompaction

@@ -22,6 +22,8 @@ var (
 	ErrAntigravityVerificationRequired = errors.New("Antigravity requires Google account verification")
 	// ErrAntigravitySignInRequired indicates that the selected CLI credential needs sign-in.
 	ErrAntigravitySignInRequired = errors.New("Antigravity requires sign-in")
+	// ErrAntigravityNoSubscription is an explicit refusal of quota access for this login.
+	ErrAntigravityNoSubscription = errors.New("Antigravity quota access denied")
 	errAntigravityUsage          = errors.New("Antigravity did not report valid account usage")
 )
 
@@ -93,16 +95,49 @@ func ReadAntigravityUsage(ctx context.Context, options Options) (acpmeta.Account
 	if cause := context.Cause(ctx); cause != nil {
 		return empty, cause
 	}
+	// Even a failed command can have run a model turn. Tell the host to stop
+	// polling that binary, and never treat a valid group's description as an error.
+	usage, parseErr := parseAntigravityUsage(data, requestedAt)
+	if parseErr != nil && !errors.Is(parseErr, errAntigravityUsage) {
+		return empty, parseErr
+	}
+	if err == nil && exit.Err == nil && exit.Code == 0 && parseErr == nil {
+		return usage, nil
+	}
 	if reason := antigravityUsageFailure(string(data)); reason != nil {
 		return empty, reason
 	}
-	if err != nil || exit.Err != nil || exit.Code != 0 {
-		return empty, errAntigravityUsage
-	}
-	return parseAntigravityUsage(data, requestedAt)
+	return empty, errAntigravityUsage
 }
 
 func antigravityUsageFailure(text string) error {
+	// agy may prefix its JSON error with a timestamp or logging level. Read
+	// only the stable status and code, never the provider's diagnostic text.
+	for line := range strings.Lines(text) {
+		_, payload, ok := strings.Cut(line, "AGY_ERROR:")
+		if !ok {
+			continue
+		}
+		var reply struct {
+			// Status is the canonical RPC status.
+			Status string `json:"status"`
+			// Code is the corresponding HTTP error when available.
+			Code int `json:"error_code"`
+		}
+		if json.Unmarshal([]byte(payload), &reply) != nil {
+			continue
+		}
+		switch status := strings.ToUpper(reply.Status); {
+		case status == "UNAUTHENTICATED" || reply.Code == 401:
+			return ErrAntigravitySignInRequired
+		case status == "PERMISSION_DENIED" || reply.Code == 403:
+			return ErrAntigravityNoSubscription
+		case status == "RESOURCE_EXHAUSTED" || reply.Code == 429:
+			return &acpmeta.AccountUsageRateLimit{}
+		case reply.Code >= 500 && reply.Code < 600:
+			return errAntigravityUsage
+		}
+	}
 	text = strings.ToLower(text)
 	switch {
 	case strings.Contains(text, "eligibility check failed"), strings.Contains(text, "verify your account"):
@@ -110,8 +145,12 @@ func antigravityUsageFailure(text string) error {
 	case strings.Contains(text, "please sign in to view account usage"):
 		// agy emits this for both revoked credentials and transient refresh failures.
 		return errAntigravityUsage
-	case strings.Contains(text, "authentication required"), strings.Contains(text, "please sign in"), strings.Contains(text, "not signed in"), strings.Contains(text, "run agy login"):
-		return ErrAntigravitySignInRequired
+	}
+	for _, phrase := range []string{"authentication required", "please sign in", "not signed in", "run agy login",
+		"not logged in", "not authenticated", "not-authenticated", "unauthenticated", "please log in", "sign in to antigravity", "no credentials"} {
+		if strings.Contains(text, phrase) {
+			return ErrAntigravitySignInRequired
+		}
 	}
 	return nil
 }
@@ -171,7 +210,7 @@ type antigravityUsageBucket struct {
 	Window string `json:"window"`
 	// Remaining distinguishes zero allowance from an unknown observation.
 	Remaining *float64 `json:"remaining_fraction"`
-	// Disabled excludes inactive metering rules.
+	// Disabled also marks a session blocked by its group's weekly cap.
 	Disabled bool `json:"disabled"`
 	// ResetTime is the provider's RFC3339 timestamp.
 	ResetTime string `json:"reset_time"`
@@ -218,16 +257,7 @@ func parseAntigravityUsage(data []byte, requestedAt time.Time) (acpmeta.AccountU
 			continue
 		}
 		empty = false
-		var valid []antigravityUsageBucket
-		for _, slot := range group.Buckets {
-			var b antigravityUsageBucket
-			if json.Unmarshal(slot, &b) != nil || b.Disabled || b.Remaining == nil {
-				continue
-			}
-			if b.ID = strings.TrimSpace(b.ID); b.ID != "" {
-				valid = append(valid, b)
-			}
-		}
+		valid := group.meteredBuckets()
 		for _, b := range valid {
 			name := b.displayName(group.Name, len(valid))
 			usage.Buckets = append(usage.Buckets, acpmeta.AccountUsageBucket{
@@ -240,6 +270,51 @@ func parseAntigravityUsage(data []byte, requestedAt time.Time) (acpmeta.AccountU
 	}
 	usage.Available = acp.Ptr(len(usage.Buckets) > 0)
 	return usage, nil
+}
+
+func (g antigravityUsageGroup) meteredBuckets() []antigravityUsageBucket {
+	var valid []antigravityUsageBucket
+	var disabled antigravityUsageBucket
+	var latestReset time.Time
+	position := -1
+	hasSession, spentWeek := false, false
+	for _, slot := range g.Buckets {
+		var b antigravityUsageBucket
+		if json.Unmarshal(slot, &b) != nil {
+			continue
+		}
+		b.ID = strings.TrimSpace(b.ID)
+		if b.ID == "" {
+			continue
+		}
+		if b.Disabled {
+			if b.Window == "5h" && position < 0 {
+				disabled, position = b, len(valid)
+			}
+			continue
+		}
+		if b.Remaining == nil {
+			continue
+		}
+		valid = append(valid, b)
+		if b.Window == "5h" {
+			hasSession = true
+		}
+		if b.Window == "weekly" && *b.Remaining <= 0 {
+			spentWeek = true
+			if reset, err := time.Parse(time.RFC3339, b.ResetTime); err == nil && reset.After(latestReset) {
+				latestReset = reset
+			}
+		}
+	}
+	// agy disables the 5h bucket when the weekly cap prevents any use. Keep
+	// its native ID and position, but never override an active session meter.
+	if position >= 0 && !hasSession && spentWeek {
+		disabled.Remaining = acp.Ptr(0.0)
+		disabled.ResetTime = latestReset.Format(time.RFC3339)
+		valid = slices.Insert(valid, position, disabled)
+	}
+	return valid
 }
 
 func (b antigravityUsageBucket) displayName(group string, siblings int) string {

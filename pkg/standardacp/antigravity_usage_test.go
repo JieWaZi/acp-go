@@ -12,6 +12,7 @@ import (
 	"time"
 
 	acp "github.com/JieWaZi/acp-go-sdk"
+	"github.com/JieWaZi/acp-go/pkg/acpmeta"
 )
 
 func TestAntigravityUsageWindows(t *testing.T) {
@@ -83,6 +84,54 @@ func TestAntigravityUsageKeepsSiblingNamesAndValidWindows(t *testing.T) {
 	}
 }
 
+func TestAntigravityUsageDisabledSessionFollowsOnlyItsSpentWeek(t *testing.T) {
+	now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	data := []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+		{"name":"Gemini","buckets":[
+			{"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":1,"disabled":true,"reset_time":"1970-01-01T00:00:00Z"},
+			{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0,"reset_time":"2027-01-05T00:00:00Z"}
+		]},
+		{"name":"Partner","buckets":[
+			{"id":"3p-weekly","window":"weekly","remaining_fraction":0,"reset_time":"2027-01-02T00:00:00Z"},
+			{"id":"3p-5h","window":"5h","disabled":true}
+		]},
+		{"name":"Open","buckets":[
+			{"id":"open-week","window":"weekly","remaining_fraction":0.7},
+			{"id":"open-off","window":"5h","disabled":true}
+		]},
+		{"name":"Mixed","buckets":[
+			{"id":"mixed-off","window":"5h","disabled":true},
+			{"id":"mixed-week","window":"weekly","remaining_fraction":0},
+			{"id":"mixed-live","window":"5h","remaining_fraction":0.6}
+		]},
+		{"name":"Weekly","buckets":[
+			{"id":"weekly","window":"weekly","remaining_fraction":0},
+			{"id":"invalid-5h","window":"5h","disabled":true,"remaining_fraction":"unknown"}
+		]}
+	]}}}`)
+	u, err := parseAntigravityUsage(data, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, b := range u.Buckets {
+		ids = append(ids, b.ID)
+	}
+	if !slices.Equal(ids, []string{"gemini-5h", "gemini-weekly", "3p-weekly", "3p-5h", "open-week", "mixed-week", "mixed-live", "weekly"}) {
+		t.Fatalf("unexpected windows: %v", ids)
+	}
+	for i, days := range map[int]int{0: 4, 3: 1} {
+		w := u.Buckets[i].Windows[0]
+		if w.Kind != "primary" || *w.DurationSeconds != 18000 || *w.UsedPercent != 100 || *w.RemainingPercent != 0 ||
+			w.ResetAtUnixSeconds == nil || *w.ResetAtUnixSeconds != now.AddDate(0, 0, days).Unix() {
+			t.Errorf("lost weekly limit for %s: %+v", ids[i], w)
+		}
+	}
+	if *u.Buckets[0].Name != "Gemini · Five Hour" || *u.Buckets[6].Windows[0].RemainingPercent != 60 {
+		t.Fatal("sibling titles or live readings lost")
+	}
+}
+
 func TestAntigravityUsageRejectsInvalidOutput(t *testing.T) {
 	for _, data := range []string{
 		`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":null}}}`,
@@ -104,7 +153,7 @@ func TestReadAntigravityUsage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, scenario := range []string{"ok", "old", "verify", "sign-in", "invalid", "cancel"} {
+	for _, scenario := range []string{"ok", "old", "verify", "sign-in", "invalid", "cancel", "unauthenticated", "throttled", "server", "misrouted", "description", "silent", "denied"} {
 		t.Run(scenario, func(t *testing.T) {
 			cwd := t.TempDir()
 			opts := Options{Provider: Antigravity, Executable: executable, WorkingDirectory: cwd,
@@ -118,9 +167,23 @@ func TestReadAntigravityUsage(t *testing.T) {
 			}
 			usage, err := ReadAntigravityUsage(ctx, opts)
 			switch scenario {
-			case "ok":
+			case "ok", "description":
 				if err != nil || usage.Buckets == nil || len(usage.Buckets) != 0 || usage.Available == nil || *usage.Available {
 					t.Fatalf("empty usage: %+v %v", usage, err)
+				}
+			case "misrouted":
+				var native *acp.RequestError
+				if !errors.As(err, &native) || native.Code != -32601 {
+					t.Fatalf("model turn must stop future probes: %v", err)
+				}
+			case "throttled":
+				var limited *acpmeta.AccountUsageRateLimit
+				if !errors.As(err, &limited) || strings.Contains(err.Error(), "private") {
+					t.Fatalf("quota read throttle: %v", err)
+				}
+			case "denied":
+				if !errors.Is(err, ErrAntigravityNoSubscription) {
+					t.Fatalf("subscription denial: %v", err)
 				}
 			case "old":
 				var native *acp.RequestError
@@ -131,11 +194,11 @@ func TestReadAntigravityUsage(t *testing.T) {
 				if !errors.Is(err, ErrAntigravityVerificationRequired) {
 					t.Fatalf("verification: %v", err)
 				}
-			case "sign-in":
+			case "sign-in", "unauthenticated":
 				if !errors.Is(err, ErrAntigravitySignInRequired) {
 					t.Fatalf("sign in: %v", err)
 				}
-			case "invalid":
+			case "invalid", "server", "silent":
 				if !errors.Is(err, errAntigravityUsage) || strings.Contains(err.Error(), "private") {
 					t.Fatalf("unsafe failure: %v", err)
 				}
@@ -176,6 +239,21 @@ func TestAntigravityUsageProcess(t *testing.T) {
 		fmt.Fprintln(os.Stderr, "Eligibility check failed: private")
 	case "sign-in":
 		fmt.Println("Please sign in: private")
+	case "description":
+		fmt.Println(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Partner","description":"Please sign in to enable more models","buckets":[]}]}}}`)
+		os.Exit(0)
+	case "misrouted":
+		fmt.Println(`{"status":"ERROR","num_turns":1,"error":"private"}`)
+	case "throttled":
+		fmt.Fprintln(os.Stderr, `warn AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","message":"private"}`)
+	case "unauthenticated":
+		fmt.Println(`AGY_ERROR: {"error_code":401,"message":"private"}`)
+	case "denied":
+		fmt.Fprintln(os.Stderr, `AGY_ERROR: {"status":"PERMISSION_DENIED","error_code":403,"message":"private"}`)
+	case "server":
+		fmt.Println(`AGY_ERROR: {"error_code":503,"message":"please sign in: private"}`)
+	case "silent":
+		fmt.Println("Please sign in to view account usage")
 	default:
 		fmt.Fprintln(os.Stderr, "private diagnostics")
 	}

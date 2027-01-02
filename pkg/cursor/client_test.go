@@ -1802,6 +1802,11 @@ func TestNativeTerminalWithoutUsageKeepsBothTurnsUnknown(t *testing.T) {
 
 func readDashboardPeriod(t *testing.T, status int, period string) (acpmeta.AccountUsage, error) {
 	t.Helper()
+	return readDashboardReplies(t, status, period, http.StatusOK)
+}
+
+func readDashboardReplies(t *testing.T, status int, period string, planStatus int) (acpmeta.AccountUsage, error) {
+	t.Helper()
 	selection := cursor.CredentialSelection{Source: cursor.DefaultLogin, ID: "bound"}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch filepath.Base(r.URL.Path) {
@@ -1814,6 +1819,12 @@ func readDashboardPeriod(t *testing.T, status int, period string) (acpmeta.Accou
 			w.WriteHeader(status)
 			_, _ = io.WriteString(w, period)
 		case "GetPlanInfo":
+			if planStatus != http.StatusOK {
+				w.Header().Set("Retry-After", "720")
+				w.WriteHeader(planStatus)
+				_, _ = io.WriteString(w, "private-response")
+				return
+			}
 			_, _ = io.WriteString(w, `{"isMerged":false,"planInfo":{"planName":"Pro+"},"nextUpgrade":{"planName":"Ultra"}}`)
 		default:
 			http.NotFound(w, r)
@@ -1832,6 +1843,24 @@ func TestDashboardRateLimitRetainsOnlyBoundSubject(t *testing.T) {
 	var limit *acpmeta.AccountUsageRateLimit
 	if !errors.As(err, &limit) || limit.RetryAfter != 10*time.Minute || strings.Contains(err.Error(), "private-response") || u.VerifiedSubject != "1" || len(u.Buckets) > 0 {
 		t.Fatalf("rate limit = %+v %v", u, err)
+	}
+}
+
+func TestDashboardOptionalPlanRateLimitKeepsVerifiedWindows(t *testing.T) {
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+		u, err := readDashboardReplies(t, http.StatusOK, `{"planUsage":{"totalPercentUsed":37}}`, status)
+		var limit *acpmeta.AccountUsageRateLimit
+		if u.VerifiedSubject != "1" || u.PlanName != nil || len(u.Buckets) != 1 || len(u.Buckets[0].Windows) != 1 ||
+			u.Buckets[0].Windows[0].UsedPercent == nil || *u.Buckets[0].Windows[0].UsedPercent != 37 {
+			t.Fatalf("missing verified usage for plan HTTP %d: %+v", status, u)
+		}
+		if status == 429 {
+			if !errors.As(err, &limit) || limit.RetryAfter != 12*time.Minute || strings.Contains(err.Error(), "private-response") {
+				t.Fatalf("plan backoff was not propagated: %v", err)
+			}
+		} else if err != nil {
+			t.Fatalf("optional plan error masked a valid quota: %v", err)
+		}
 	}
 }
 

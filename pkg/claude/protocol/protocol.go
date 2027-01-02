@@ -233,6 +233,8 @@ type SystemMessage struct {
 	BackgroundTasks *[]BackgroundTask `json:"tasks,omitempty"`
 	// CompactResult is an explicit success or failure from a compaction status frame.
 	CompactResult string `json:"compact_result,omitempty"`
+	// CompactError can report exhausted automatic compaction attempts.
+	CompactError json.RawMessage `json:"compact_error,omitempty"`
 	// RetryAttempt counts this attempt of a native API retry, when reported.
 	RetryAttempt *int `json:"attempt,omitempty"`
 	// MaxRetries is the CLI's stated retry limit.
@@ -357,6 +359,8 @@ type ResultMessage struct {
 	TerminalReason string `json:"terminal_reason,omitempty"`
 	// APIErrorStatus is the HTTP status when the CLI identifies an API error.
 	APIErrorStatus *int `json:"api_error_status,omitempty"`
+	// APIErrorType is the provider's failure code on an unsuccessful result.
+	APIErrorType string `json:"api_error_type,omitempty"`
 	// LocalCommand identifies a CLI slash command that completed locally.
 	LocalCommand string `json:"local_command,omitempty"`
 	// ResultIndex orders results within one process, never across resumes.
